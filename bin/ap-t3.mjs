@@ -58,8 +58,11 @@ function validateId(id) {
 
 function hostedPrompt(blocks) {
   const parts = blocks.map(part => part.text);
-  if (parts.length > 1 && parts.at(-1).startsWith("<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness") &&
-      parts.at(-1).includes('</runtime_info>')) {
+  const runtime = parts.at(-1) ?? '';
+  if (parts.length > 1 && !parts.at(-2).startsWith('<external_') &&
+      runtime.startsWith("<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness") &&
+      runtime.includes("so the user can open it in T3 Code's files viewer.</runtime_info>\n\n<pull_request_linking>\n") &&
+      runtime.endsWith('\n</pull_request_linking>')) {
     parts.pop();
   }
   const last = parts.at(-1) ?? '';
@@ -70,7 +73,10 @@ function hostedPrompt(blocks) {
   if (last.startsWith(header) && boundary > 0 && last.endsWith(footer)) {
     const instructions = last.slice(header.length, boundary);
     const mode = instructions.split('\n\n## T3 Code browser\n', 1)[0];
-    if (/^## T3 Code interaction mode: (Default|Plan)\n/.test(mode)) {
+    if (/^## T3 Code interaction mode: (Default|Plan)\n\n/.test(mode) &&
+        mode.endsWith('Treat this mode as active until T3 Code supplies a different interaction-mode instruction.') &&
+        instructions.includes('\n\n## T3 Code orchestration\n') &&
+        instructions.includes('\n\nACP fallback: if the T3 tools are absent')) {
       parts[parts.length - 1] = mode + '\n\n' + last.slice(boundary + separator.length, -footer.length);
     }
   }
