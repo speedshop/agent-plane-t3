@@ -39,7 +39,11 @@ async function client(t, name = 't3-code', previewOrigin) {
   const init = await next();
   assert.equal(init.result.protocolVersion, 1);
   assert.deepEqual(init.result.agentCapabilities.sessionCapabilities.resume, {});
-  return { send, next, calls, fixtures, home };
+  const disconnect = () => {
+    proc.stdin.end();
+    return closed;
+  };
+  return { send, next, calls, fixtures, home, disconnect };
 }
 
 test('a discovery probe discards its intent without launching compute', { timeout: 5000 }, async t => {
@@ -198,6 +202,9 @@ const previewUrl = `https://${previewId}.previews.example.test:8443/`;
 const running = `${sessionId} ${sandboxId} running\n`;
 const other = `${'d'.repeat(32)} ${'e'.repeat(32)} running\n`;
 const stderrSecret = 'do not relay stderr fixture';
+const liveUntil = Math.floor(Date.now() / 1000) + 300;
+const previewListCall = `preview list ${sessionId} ${sandboxId}`;
+const row = (port, expiresAt, url = previewUrl) => `${port} ${expiresAt} ${url}\n`;
 
 async function previewClient(t, origin = previewOrigin) {
   const connection = await client(t, 't3-code', origin);
@@ -206,33 +213,57 @@ async function previewClient(t, origin = previewOrigin) {
   return connection;
 }
 
-test('preview start uses only the current running placement and reports the configured URL and revoke command', { timeout: 5000 }, async t => {
+test('preview lookup uses the unique running placement and reports all and only matching unexpired records', { timeout: 5000 }, async t => {
   for (const [origin, url, port] of [
     [previewOrigin, previewUrl, 1024],
     ['http://localhost:19451', `http://${previewId}.localhost:19451/`, 65535],
   ]) {
     const { send, next, calls, fixtures } = await previewClient(t, origin);
+    const ids = [previewId, ...Array.from({ length: 7 }, (_, i) => String(i).repeat(32))];
+    const urls = ids.map(id => url.replace(previewId, id));
+    const stdout = urls.map((recorded, i) => row(i === 7 ? 3000 : port, i === 6 ? 1 : liveUntil, recorded)).join('');
     fixtures({
       'workspace list': { stdout: `${other}${sessionId} ${'c'.repeat(32)} suspended\n${running}` },
-      'preview start': { stdout: url + '\n', stderr: stderrSecret },
+      'preview list': { stdout, stderr: stderrSecret },
     });
     send(2, 'session/prompt', input(`/preview ${port}`));
-    assert.deepEqual((await next()).params.update, {
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: `Preview: ${url}\n\nTo revoke: \`/preview revoke ${previewId}\`` },
-    });
+    const { params: { update } } = await next();
+    assert.equal(update.sessionUpdate, 'agent_message_chunk');
+    assert.match(update.content.text, /Recorded unexpired previews.*reachability not checked/);
+    assert.deepEqual(update.content.text.match(/^https?:\/\/.*$/gm), urls.slice(0, 6));
+    assert.deepEqual(update.content.text.match(/`ap preview revoke [^`]*`/g),
+      ids.slice(0, 6).map(id => `\`ap preview revoke ${sessionId} ${id}\``));
+    assert.ok(!update.content.text.includes(stderrSecret));
     assert.equal((await next()).result.stopReason, 'end_turn');
-    assert.deepEqual(calls(), ['workspace list', `preview start ${sessionId} ${sandboxId} ${port}`]);
+    assert.deepEqual(calls(), ['workspace list', previewListCall]);
   }
 });
 
-test('preview revoke is scoped to the ACP session without looking up or waking a workspace', { timeout: 5000 }, async t => {
-  const { send, next, calls, fixtures } = await previewClient(t, null);
-  fixtures({ 'preview revoke': { stdout: `${previewId} revoked\n`, stderr: stderrSecret } });
+test('human, agent-authored and scheduled T3 slash prompts have the same read-only ACP behavior', { timeout: 5000 }, async t => {
+  for (const sender of ['human', 'agent via t3_thread_send', 'scheduled task']) {
+    await t.test(sender, { timeout: 5000 }, async delivery => {
+      const { send, next, calls, fixtures } = await previewClient(delivery);
+      fixtures({ 'workspace list': { stdout: running }, 'preview list': {} });
+      send(2, 'session/prompt', input('/preview 3000'));
+      const { params: { update } } = await next();
+      assert.equal(update.content.text, 'No recorded unexpired preview for port 3000. To start one, run this in your operator terminal:\n\n' +
+        `\`ap preview start ${sessionId} ${sandboxId} 3000\`\n\nThen send \`/preview 3000\` again.`);
+      assert.equal((await next()).result.stopReason, 'end_turn');
+      send(3, 'session/prompt', input(`/preview revoke ${previewId}`));
+      assert.equal((await next()).params.update.content.text,
+        `Preview ${previewId} was not revoked.\n\nTo revoke in your operator terminal: \`ap preview revoke ${sessionId} ${previewId}\``);
+      assert.equal((await next()).result.stopReason, 'end_turn');
+      assert.deepEqual(calls(), ['workspace list', previewListCall]);
+    });
+  }
+});
+
+test('preview revoke instructions need neither an origin nor a subprocess', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await previewClient(t, null);
   send(2, 'session/prompt', input(`/preview revoke ${previewId}`));
-  assert.equal((await next()).params.update.content.text, `Preview ${previewId} revoked.`);
+  assert.match((await next()).params.update.content.text, /was not revoked/);
   assert.equal((await next()).result.stopReason, 'end_turn');
-  assert.deepEqual(calls(), [`preview revoke ${sessionId} ${previewId}`]);
+  assert.deepEqual(calls(), []);
 });
 
 test('malformed raw preview attempts and extra blocks never reach Pi or ap', { timeout: 5000 }, async t => {
@@ -269,7 +300,25 @@ test('preview examples in wrappers, user prose, and Pi output do not invoke prev
   assert.deepEqual(calls(), Array.from({ length: 3 }, () => [`resume ${sessionId} --interface rpc --tail`, 'get_state', 'prompt']).flat());
 });
 
-test('preview start fails closed on no unique running match, invalid output, or an oversized list', { timeout: 5000 }, async t => {
+test('T3 history handoff can reach Pi with old preview commands and URLs without replaying them', { timeout: 5000 }, async t => {
+  const { send, next, calls, fixtures } = await previewClient(t);
+  fixtures({ 'workspace list': { stdout: running }, 'preview list': { stdout: row(3000, liveUntil) } });
+  send(2, 'session/prompt', input('/preview 3000'));
+  const { params: { update } } = await next();
+  assert.equal((await next()).result.stopReason, 'end_turn');
+  const history = '[Historical user; user_message; thread=old; run=old; item=1; provider-thread=old; status=completed]\n/preview 3000\n\n' +
+    '[Historical assistant; assistant_message; thread=old; run=old; item=2; provider-thread=old; status=completed]\n' +
+    update.content.text + '\n\nUser message:\nContinue working on the app.';
+  send(3, 'session/prompt', input(history));
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  await next();
+  assert.equal((await next()).params.update.content.text, history);
+  assert.ok(history.includes(previewUrl));
+  assert.equal((await next()).result.stopReason, 'end_turn');
+  assert.deepEqual(calls(), ['workspace list', previewListCall, `resume ${sessionId} --interface rpc --tail`, 'get_state', 'prompt']);
+});
+
+test('preview lookup fails closed on no unique running match, invalid output, or an oversized workspace list', { timeout: 5000 }, async t => {
   const { send, next, calls, fixtures } = await previewClient(t);
   const cases = [
     ['', /No running/],
@@ -282,51 +331,64 @@ test('preview start fails closed on no unique running match, invalid output, or 
     fixtures({ 'workspace list': { stdout, stderr: stderrSecret } });
     send(2, 'session/prompt', input('/preview 3000'));
     const { error } = await next();
-    assert.equal(error.code, -32000);
+    assert.equal(error.code, -32603);
     assert.match(error.message, expected);
     assert.doesNotMatch(error.message, /secret|partial row/);
   }
   assert.deepEqual(calls(), Array(cases.length).fill('workspace list'));
 });
 
-test('preview start requires a valid configured origin, not a default or an arbitrary URL', { timeout: 5000 }, async t => {
+test('preview lookup requires a valid configured origin, not a default or an arbitrary URL', { timeout: 5000 }, async t => {
   for (const origin of [null, 'https://user:password@previews.example.test', 'https://previews.example.test/path']) {
     const { send, next, calls } = await previewClient(t, origin);
     send(2, 'session/prompt', input('/preview 3000'));
     const { error } = await next();
+    assert.equal(error.code, -32603);
     assert.match(error.message, /Set a valid preview_origin/);
     assert.doesNotMatch(error.message, /password/);
     assert.deepEqual(calls(), []);
   }
 });
 
-test('preview start and revoke relay only verified successful stdout, never login responses or stderr', { timeout: 5000 }, async t => {
+test('preview lookup validates the entire bounded list before displaying any record', { timeout: 10000 }, async t => {
   const { send, next, calls, fixtures } = await previewClient(t);
-  const cases = [
-    ['start', previewUrl + '\n', 1],
-    ['start', previewUrl.replace('previews.example.test:8443', 'other.example.test') + '\n', 0],
-    ['start', previewUrl + '?proof=secret\n', 0],
-    ['start', previewUrl + '\nsecret trailing line\n', 0],
-    ['start', 'secret'.repeat(200), 0],
-    ['revoke', `${sandboxId} revoked\n`, 0],
-    ['revoke', 'secret-login-response\n', 0],
+  const valid = row(3000, liveUntil);
+  const secondUrl = previewUrl.replace(previewId, sandboxId);
+  const invalid = [
+    valid.trimEnd(), valid + '\n', valid.replace('\n', '\r\n'),
+    valid + 'secret-login-response\n',
+    valid + row(3001, 1, secondUrl.replace('previews.example.test:8443', 'other.example.test')),
+    row(3000, liveUntil, previewUrl + '?proof=secret'), row(3000, liveUntil, previewUrl + '#secret'),
+    row(3000, liveUntil, previewUrl + 'secret'), row(3000, liveUntil, previewUrl.slice(0, -1)),
+    row(3000, liveUntil, previewUrl.replace(previewId, previewId.toUpperCase())),
+    row(3000, liveUntil, previewUrl.replace(':8443', '')),
+    row(3000, liveUntil, previewUrl.replace('https:', 'http:')),
+    row(3000, liveUntil, previewUrl.replace('://', '://secret@')),
+    row(1023, liveUntil), row(65536, liveUntil), row('03000', liveUntil),
+    row(3000, '-1'), row(3000, '01'), row(3000, '1.5'), row(3000, '1e10'), row(3000, '9007199254740992'),
+    valid + row(3001, 1),
+    Array.from({ length: 9 }, (_, i) => row(3000, liveUntil, previewUrl.replace(previewId, String(i).repeat(32)))).join(''),
   ];
-  for (const [operation, stdout, status] of cases) {
-    fixtures({ 'workspace list': { stdout: running }, [`preview ${operation}`]: { stdout, status, stderr: stderrSecret } });
-    send(2, 'session/prompt', input(operation === 'start' ? '/preview 3000' : `/preview revoke ${previewId}`));
-    const { error } = await next();
-    assert.equal(error.code, -32000);
-    assert.match(error.message, /Could not confirm preview/);
-    assert.doesNotMatch(error.message, /secret|example\.test|fixture/);
+  const cases = [
+    ...invalid.map(stdout => ({ stdout, error: 'Invalid Agent Plane preview list.' })),
+    { stdout: 'secret'.repeat(600), error: 'Could not list Agent Plane previews.' },
+    { stdout: valid, status: 1, error: 'Could not list Agent Plane previews.' },
+  ];
+  for (const { stdout, status, error } of cases) {
+    fixtures({ 'workspace list': { stdout: running }, 'preview list': { stdout, status, stderr: stderrSecret } });
+    send(2, 'session/prompt', input('/preview 3000'));
+    assert.deepEqual((await next()).error, { code: -32603, message: error });
   }
-  assert.deepEqual(calls(), cases.flatMap(([operation]) => operation === 'start' ?
-    ['workspace list', `preview start ${sessionId} ${sandboxId} 3000`] : [`preview revoke ${sessionId} ${previewId}`]));
+  assert.deepEqual(calls(), cases.flatMap(() => ['workspace list', previewListCall]));
 });
 
-test('cancel and close stop an active preview client without retrying or waiting for the deadline', { timeout: 5000 }, async t => {
-  for (const closing of [false, true]) {
-    const { send, next, calls, fixtures, home } = await previewClient(t);
-    fixtures({ 'workspace list': { stdout: running }, 'preview start': { wait: true, stdout: previewUrl + '\n' } });
+test('cancel, close, and EOF stop a read-only preview client without retrying', { timeout: 5000 }, async t => {
+  for (const [operation, stage] of [['cancel', 'workspace list'], ['close', 'preview list'], ['EOF', 'preview list']]) {
+    const { send, next, calls, fixtures, home, disconnect } = await previewClient(t);
+    fixtures({
+      'workspace list': { stdout: running, wait: stage === 'workspace list' },
+      'preview list': { stdout: row(3000, liveUntil), wait: stage === 'preview list' },
+    });
     send(2, 'session/prompt', input('/preview 3000'));
     const pidPath = join(home, 'waiting-pid');
     let pid;
@@ -337,14 +399,19 @@ test('cancel and close stop an active preview client without retrying or waiting
     assert.ok(pid > 1);
     send(3, 'session/prompt', input('overlap'));
     assert.equal((await next()).error.code, -32602);
-    send(closing ? 4 : undefined, closing ? 'session/close' : 'session/cancel', { sessionId });
-    const replies = closing ? [await next(), await next()].sort((a, b) => a.id - b.id) : [await next()];
-    assert.deepEqual(replies[0].result, { stopReason: 'cancelled' });
-    if (closing) assert.deepEqual(replies[1].result, {});
-    send(5, 'session/set_model', { sessionId, modelId: 'example' });
-    const after = await next();
-    if (closing) assert.equal(after.error.code, -32602);
-    else assert.deepEqual(after.result, {});
+    if (operation === 'EOF') {
+      assert.deepEqual(await disconnect(), [0, null]);
+    } else {
+      const closing = operation === 'close';
+      send(closing ? 4 : undefined, `session/${operation}`, { sessionId });
+      const replies = closing ? [await next(), await next()].sort((a, b) => a.id - b.id) : [await next()];
+      assert.deepEqual(replies[0], { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+      if (closing) assert.deepEqual(replies[1].result, {});
+      send(5, 'session/set_model', { sessionId, modelId: 'example' });
+      const after = await next();
+      if (closing) assert.equal(after.error.code, -32602);
+      else assert.deepEqual(after.result, {});
+    }
     const alive = () => {
       try {
         process.kill(pid, 0);
@@ -356,6 +423,6 @@ test('cancel and close stop an active preview client without retrying or waiting
     };
     for (let i = 0; alive() && i < 100; i++) await delay(10);
     assert.equal(alive(), false);
-    assert.deepEqual(calls(), ['workspace list', `preview start ${sessionId} ${sandboxId} 3000`]);
+    assert.deepEqual(calls(), stage === 'workspace list' ? ['workspace list'] : ['workspace list', previewListCall]);
   }
 });

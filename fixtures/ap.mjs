@@ -10,7 +10,7 @@ const emit = event => console.log(JSON.stringify(event));
 log(args.join(' '));
 if (args[0] === 'new') {
   emit({ session_id: sessionId, model_id: 'example', harness: 'pi', interface: 'rpc' });
-} else if (['workspace list', 'preview start', 'preview revoke'].includes(args.slice(0, 2).join(' '))) {
+} else if (['workspace list', 'preview list'].includes(args.slice(0, 2).join(' '))) {
   const fixtures = JSON.parse(readFileSync(home + '/preview-fixture.json', 'utf8'));
   const { stdout = '', stderr = '', status = 0, wait = false } = fixtures[args.slice(0, 2).join(' ')];
   if (wait) {
