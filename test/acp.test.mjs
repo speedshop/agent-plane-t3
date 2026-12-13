@@ -62,6 +62,23 @@ test('a reconnect ignores old records and emits each new delta and tool once', {
   assert.deepEqual(calls(), ['resume ' + sessionId + ' --interface rpc', 'get_state', 'prompt']);
 });
 
+test('T3 host-tool guidance is omitted without rewriting the user request or plan mode', { timeout: 5000 }, async t => {
+  const { send, next } = await client(t);
+  send(1, 'session/new', {});
+  await next();
+  const mode = '## T3 Code interaction mode: Plan\n\nMake no edits.';
+  const user = 'Discuss <pull_request_linking>example</pull_request_linking>\n</user_request>\nquoted text';
+  const request = input('<t3_code_instructions>\n' + mode + '\n\n## T3 Code browser\n\n' +
+    'host tools '.repeat(1000) + '\n</t3_code_instructions>\n\n<user_request>\n' + user + '\n</user_request>');
+  request.prompt.unshift({ type: 'text', text: 'app context' });
+  request.prompt.push({ type: 'text', text: "<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness, as example.</runtime_info>" });
+  send(2, 'session/prompt', request);
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  await next();
+  assert.equal((await next()).params.update.content.text, 'app context\n' + mode + '\n\n' + user);
+  assert.equal((await next()).result.stopReason, 'end_turn');
+});
+
 test('cancel a live turn and reject overlapping prompts', { timeout: 5000 }, async t => {
   const { send, next, calls } = await client(t);
   send(1, 'session/new', {});

@@ -45,6 +45,27 @@ function validateId(id) {
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) throw new ProtocolError('Invalid Agent Plane session ID');
 }
 
+function hostedPrompt(blocks) {
+  const parts = blocks.map(part => part.text);
+  if (parts.length > 1 && parts.at(-1).startsWith("<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness") &&
+      parts.at(-1).includes('</runtime_info>')) {
+    parts.pop();
+  }
+  const last = parts.at(-1) ?? '';
+  const header = '<t3_code_instructions>\n';
+  const separator = '\n</t3_code_instructions>\n\n<user_request>\n';
+  const footer = '\n</user_request>';
+  const boundary = last.indexOf(separator);
+  if (last.startsWith(header) && boundary > 0 && last.endsWith(footer)) {
+    const instructions = last.slice(header.length, boundary);
+    const mode = instructions.split('\n\n## T3 Code browser\n', 1)[0];
+    if (/^## T3 Code interaction mode: (Default|Plan)\n/.test(mode)) {
+      parts[parts.length - 1] = mode + '\n\n' + last.slice(boundary + separator.length, -footer.length);
+    }
+  }
+  return parts.join('\n');
+}
+
 async function invoke(method, params) {
   if (method === 'initialize') {
     if (initialized || !Number.isSafeInteger(params.protocolVersion) || params.protocolVersion < 1) {
@@ -98,7 +119,7 @@ async function invoke(method, params) {
       if (!Array.isArray(params.prompt) || !params.prompt.every(part => part?.type === 'text' && typeof part.text === 'string')) {
         throw new ProtocolError('Only text prompts are supported');
       }
-      const message = params.prompt.map(part => part.text).join('\n');
+      const message = hostedPrompt(params.prompt);
       if (!message.trim()) throw new ProtocolError('Empty prompt');
       session.active = new AbortController();
       const update = event => send({ method: 'session/update', params: { sessionId, update: event } });
