@@ -25,6 +25,7 @@ const setup = { configOptions, models: { currentModelId: model, availableModels:
 const sessions = new Map();
 const disconnect = new AbortController();
 let initialized = false;
+let interactive = false;
 
 function run(...args) {
   return execFileSync(ap, ['--home', home, ...args], {
@@ -72,6 +73,7 @@ async function invoke(method, params) {
       throw new ProtocolError('Expected an ACP version compatible with v1');
     }
     initialized = true;
+    interactive = params.clientInfo?.name === 't3-code';
     return {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: 'Agent Plane (Pi)', version: '0.1.0' },
@@ -106,25 +108,34 @@ async function invoke(method, params) {
       if (params.configId !== 'model' || params.value !== model) throw new ProtocolError('Unsupported option');
       return { configOptions };
     case 'session/cancel':
-      session.active?.abort();
+      session.active?.cancel.abort();
       return {};
     case 'session/close':
+      if (session.active) {
+        session.active.cancel.abort();
+        await session.active.result;
+      }
+      sessions.delete(sessionId);
+      return {};
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
-      if (method === 'session/delete') run('discard', sessionId);
+      run('discard', sessionId);
       sessions.delete(sessionId);
       return {};
     case 'session/prompt': {
+      if (!interactive) throw new ProtocolError('Only interactive T3 threads may prompt hosted Pi');
       if (session.active) throw new ProtocolError('Prompt already in progress');
       if (!Array.isArray(params.prompt) || !params.prompt.every(part => part?.type === 'text' && typeof part.text === 'string')) {
         throw new ProtocolError('Only text prompts are supported');
       }
       const message = hostedPrompt(params.prompt);
       if (!message.trim()) throw new ProtocolError('Empty prompt');
-      session.active = new AbortController();
+      const cancel = new AbortController();
       const update = event => send({ method: 'session/update', params: { sessionId, update: event } });
+      const result = prompt(config, sessionId, message, update, cancel.signal, disconnect.signal);
+      session.active = { cancel, result };
       try {
-        return await prompt(config, sessionId, message, update, session.active.signal, disconnect.signal);
+        return await result;
       } finally {
         delete session.active;
       }

@@ -25,13 +25,14 @@ if (args[0] === 'new') {
       if (message === 'drop') process.exit(1);
       reply({ disposition: 'started' });
       emit({ type: 'tool_execution_start', toolName: 'read', toolCallId: 'a', args: { path: 'README' } });
+      if (message === 'lost-tool') process.exit(1);
       if (message === 'wait') continue;
       emit({ type: 'tool_execution_end', toolCallId: 'a', isError: false, result: { content: [{ type: 'text', text: 'result' }] } });
       text(message);
       emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: message }] } });
       settled(false);
     } else if (type === 'abort') {
-      settled(true);
+      settled(false);
     }
   }
 } else if (args[0] !== 'discard') {

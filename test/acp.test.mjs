@@ -12,7 +12,7 @@ const sessionId = '0123456789abcdef0123456789abcdef';
 const local = name => fileURLToPath(new URL('../' + name, import.meta.url));
 const input = text => ({ sessionId, prompt: [{ type: 'text', text }] });
 
-async function client(t) {
+async function client(t, name = 't3-code') {
   const home = mkdtempSync(join(tmpdir(), 'ap-t3-'));
   writeFileSync(join(home, 'client.json'), JSON.stringify({ repository: 'owner/repo', models: { pi: 'example' } }));
   const proc = spawn(process.execPath, [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home],
@@ -28,7 +28,7 @@ async function client(t) {
   const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   const next = async () => JSON.parse((await output.next()).value);
   const calls = () => readFileSync(join(home, 'calls'), 'utf8').trim().split('\n');
-  send(0, 'initialize', { protocolVersion: 2 });
+  send(0, 'initialize', { protocolVersion: 2, clientInfo: { name, version: '0.0.0' } });
   const init = await next();
   assert.equal(init.result.protocolVersion, 1);
   assert.deepEqual(init.result.agentCapabilities.sessionCapabilities.resume, {});
@@ -88,8 +88,49 @@ test('cancel a live turn and reject overlapping prompts', { timeout: 5000 }, asy
   send(3, 'session/prompt', input('overlap'));
   assert.equal((await next()).error.code, -32602);
   send(undefined, 'session/cancel', { sessionId });
+  assert.equal((await next()).params.update.status, 'failed');
   assert.equal((await next()).result.stopReason, 'cancelled');
   assert.equal(calls().at(-1), 'abort');
+});
+
+test('T3 hidden text generation cannot start a tool-enabled session', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t, 't3-code-session-manager');
+  send(1, 'session/new', {});
+  await next();
+  send(2, 'session/prompt', input('Generate a title'));
+  assert.equal((await next()).error.code, -32602);
+  send(3, 'session/delete', { sessionId });
+  assert.deepEqual((await next()).result, {});
+  assert.deepEqual(calls(), ['new --github owner/repo --harness pi --interface rpc --defer', 'discard ' + sessionId]);
+});
+
+test('explicit close aborts a busy turn and waits for settlement', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/resume', { sessionId });
+  await next();
+  send(2, 'session/prompt', input('wait'));
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  send(3, 'session/close', { sessionId });
+  assert.equal((await next()).params.update.status, 'failed');
+  const replies = [await next(), await next()].sort((a, b) => a.id - b.id);
+  assert.equal(replies[0].result.stopReason, 'cancelled');
+  assert.deepEqual(replies[1].result, {});
+  assert.equal(calls().at(-1), 'abort');
+  send(4, 'session/prompt', input('more'));
+  assert.equal((await next()).error.code, -32602);
+});
+
+test('report a lost tool result before failing the prompt', { timeout: 5000 }, async t => {
+  const { send, next } = await client(t);
+  send(1, 'session/resume', { sessionId });
+  await next();
+  send(2, 'session/prompt', input('lost-tool'));
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  const { params: { update } } = await next();
+  assert.equal(update.toolCallId, 'a');
+  assert.equal(update.status, 'failed');
+  assert.match(update.content[0].content.text, /unknown/);
+  assert.equal((await next()).error.code, -32000);
 });
 
 test('invalid inputs never launch; missing acknowledgments never retry', { timeout: 5000 }, async t => {
