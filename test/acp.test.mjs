@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const sessionId = '0123456789abcdef0123456789abcdef';
+const local = name => fileURLToPath(new URL('../' + name, import.meta.url));
+const input = text => ({ sessionId, prompt: [{ type: 'text', text }] });
+
+async function client(t) {
+  const home = mkdtempSync(join(tmpdir(), 'ap-t3-'));
+  writeFileSync(join(home, 'client.json'), JSON.stringify({ repository: 'owner/repo', models: { pi: 'example' } }));
+  const proc = spawn(process.execPath, [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home],
+    { stdio: ['pipe', 'pipe', 'inherit'], cwd: home });
+  const closed = once(proc, 'close');
+  t.after(async () => {
+    proc.stdin.end();
+    const [status] = await closed;
+    rmSync(home, { recursive: true, force: true });
+    assert.equal(status, 0);
+  });
+  const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const next = async () => JSON.parse((await output.next()).value);
+  const calls = () => readFileSync(join(home, 'calls'), 'utf8').trim().split('\n');
+  send(0, 'initialize', { protocolVersion: 1 });
+  assert.deepEqual((await next()).result.agentCapabilities.sessionCapabilities.resume, {});
+  return { send, next, calls };
+}
+
+test('a discovery probe discards its intent without launching compute', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/new', { cwd: '/not-a-checkout', mcpServers: [] });
+  assert.equal((await next()).result.sessionId, sessionId);
+  send(2, 'session/delete', { sessionId });
+  assert.deepEqual((await next()).result, {});
+  assert.deepEqual(calls(), ['new --github owner/repo --harness pi --interface rpc --defer', 'discard ' + sessionId]);
+});
+
+test('a reconnect ignores old records and emits each new delta and tool once', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/resume', { sessionId });
+  assert.equal((await next()).result.models.currentModelId, 'example');
+  send(2, 'session/prompt', input('hello'));
+  const updates = [];
+  for (let i = 0; i < 3; i++) {
+    const { params } = await next();
+    assert.equal(params.sessionId, sessionId);
+    updates.push(params.update);
+  }
+  assert.deepEqual(updates.map(e => e.sessionUpdate), ['tool_call', 'tool_call_update', 'agent_message_chunk']);
+  assert.equal(updates[1].status, 'completed');
+  assert.equal(updates[2].content.text, 'hello');
+  assert.equal((await next()).result.stopReason, 'end_turn');
+  assert.deepEqual(calls(), ['resume ' + sessionId + ' --interface rpc', 'get_state', 'prompt']);
+});
+
+test('cancel a live turn and reject overlapping prompts', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/new', {});
+  await next();
+  send(2, 'session/prompt', input('wait'));
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  send(3, 'session/prompt', input('overlap'));
+  assert.equal((await next()).error.code, -32602);
+  send(undefined, 'session/cancel', { sessionId });
+  assert.equal((await next()).result.stopReason, 'cancelled');
+  assert.equal(calls().at(-1), 'abort');
+});
+
+test('invalid inputs never launch; missing acknowledgments never retry', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/resume', { sessionId: '../private' });
+  assert.equal((await next()).error.code, -32602);
+  send(2, 'session/resume', { sessionId });
+  await next();
+  send(3, 'session/prompt', { sessionId, prompt: [{ type: 'resource_link', uri: 'file:///private' }] });
+  assert.equal((await next()).error.code, -32602);
+  send(4, 'session/prompt', input('drop'));
+  assert.equal((await next()).error.code, -32000);
+  assert.equal(calls().filter(value => value === 'prompt').length, 1);
+});
