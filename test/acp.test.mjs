@@ -59,7 +59,7 @@ test('a reconnect ignores old records and emits each new delta and tool once', {
   assert.equal(updates[1].status, 'completed');
   assert.equal(updates[2].content.text, 'hello');
   assert.equal((await next()).result.stopReason, 'end_turn');
-  assert.deepEqual(calls(), ['resume ' + sessionId + ' --interface rpc', 'get_state', 'prompt']);
+  assert.deepEqual(calls(), ['resume ' + sessionId + ' --interface rpc --tail', 'get_state', 'prompt']);
 });
 
 test('T3 host-tool guidance is omitted without rewriting the user request or plan mode', { timeout: 5000 }, async t => {
@@ -131,6 +131,21 @@ test('report a lost tool result before failing the prompt', { timeout: 5000 }, a
   assert.equal(update.status, 'failed');
   assert.match(update.content[0].content.text, /unknown/);
   assert.equal((await next()).error.code, -32000);
+});
+
+test('multi-frame-sized text stays one command; reject oversize before attaching', { timeout: 5000 }, async t => {
+  const { send, next, calls } = await client(t);
+  send(1, 'session/resume', { sessionId });
+  await next();
+  send(2, 'session/prompt', input('a'.repeat(32768)));
+  assert.equal((await next()).error.code, -32602);
+  const message = 'multiple lines\n'.repeat(1600);
+  send(3, 'session/prompt', input(message));
+  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
+  await next();
+  assert.equal((await next()).params.update.content.text, message);
+  assert.equal((await next()).result.stopReason, 'end_turn');
+  assert.deepEqual(calls(), ['resume ' + sessionId + ' --interface rpc --tail', 'get_state', 'prompt']);
 });
 
 test('invalid inputs never launch; missing acknowledgments never retry', { timeout: 5000 }, async t => {
