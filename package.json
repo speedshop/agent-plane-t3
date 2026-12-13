@@ -1,0 +1,10 @@
+{
+  "name": "@speedshop/agent-plane-t3",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "bin": { "ap-t3": "bin/ap-t3.mjs" },
+  "files": ["bin", "lib"],
+  "scripts": { "test": "node --test", "bundle": "node tools/bundle.mjs" }
+}
