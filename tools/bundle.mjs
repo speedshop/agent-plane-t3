@@ -16,7 +16,7 @@ try {
   const root = join(stage, 'agent-plane-t3');
   mkdirSync(join(root, 'bin'), { recursive: true });
   mkdirSync(join(root, 'lib'));
-  for (const path of ['bin/ap-t3.mjs', 'lib/pi.mjs', 'lib/wire.mjs', 'package.json', 'README.md']) {
+  for (const path of ['bin/ap-t3.mjs', 'lib/pi.mjs', 'lib/preview.mjs', 'lib/wire.mjs', 'package.json', 'README.md']) {
     copyFileSync(join(source, path), join(root, path));
   }
   copyFileSync(process.execPath, join(root, 'bin/node'));
