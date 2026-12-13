@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "oathPath": "README.md",
+  "sourceHash": "fnv1a:4225f79f",
+  "examples": [
+    {
+      "name": "Agent Plane for T3 Code",
+      "status": "passed",
+      "lines": [
+        3
+      ]
+    },
+    {
+      "name": "Open and revoke an operator preview",
+      "status": "passed",
+      "lines": [
+        31
+      ]
+    }
+  ]
+}

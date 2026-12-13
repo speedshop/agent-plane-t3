@@ -1,0 +1,44 @@
+{
+  "version": 3,
+  "oathPath": "spec/t3_bridge.md",
+  "sourceHash": "fnv1a:a775bec3",
+  "examples": [
+    {
+      "name": "Harnesses and ACP providers",
+      "status": "passed",
+      "lines": [
+        7,
+        8,
+        9
+      ]
+    },
+    {
+      "name": "Multi-project sync and dynamic models",
+      "status": "passed",
+      "lines": [
+        13,
+        14,
+        15
+      ]
+    },
+    {
+      "name": "Prompt sanitization and T3 UI tools",
+      "status": "passed",
+      "lines": [
+        19,
+        20,
+        21,
+        22
+      ]
+    },
+    {
+      "name": "Handoff, forking, and operator previews",
+      "status": "passed",
+      "lines": [
+        26,
+        27,
+        28
+      ]
+    }
+  ]
+}
