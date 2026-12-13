@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { prompt } from '../lib/pi.mjs';
+import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
 const { values: { ap, home, provider } } = parseArgs({
@@ -21,12 +22,12 @@ if (provider) {
   writeFileSync(1, JSON.stringify({ providerInstances: { ap_pi } }, null, 2) + '\n');
   process.exit(0);
 }
-const { repository, models } = JSON.parse(readFileSync(join(home, 'client.json'), 'utf8'));
+const { repository, models, preview_origin: previewOrigin } = JSON.parse(readFileSync(join(home, 'client.json'), 'utf8'));
 const model = models?.pi;
 if (typeof model !== 'string' || !/^[!-~]{1,200}$/.test(model) || typeof repository !== 'string') {
   throw new Error('Configure a repository and a hosted Pi model in client.json');
 }
-const config = { ap, home, model };
+const config = { ap, home, model, previewOrigin };
 const configOptions = [{
   id: 'model', name: 'Model', category: 'model', type: 'select',
   currentValue: model, options: [{ value: model, name: model }],
@@ -141,14 +142,22 @@ async function invoke(method, params) {
     case 'session/prompt': {
       if (!interactive) throw new ProtocolError('Only interactive T3 threads may prompt hosted Pi');
       if (session.active) throw new ProtocolError('Prompt already in progress');
-      if (!Array.isArray(params.prompt) || !params.prompt.every(part => part?.type === 'text' && typeof part.text === 'string')) {
+      const blocks = params.prompt;
+      if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
+      const command = previewCommand(blocks);
+      if (!blocks.every(part => part?.type === 'text' && typeof part.text === 'string')) {
         throw new ProtocolError('Only text prompts are supported');
       }
-      const message = hostedPrompt(params.prompt);
-      if (!message.trim()) throw new ProtocolError('Empty prompt');
       const cancel = new AbortController();
       const update = event => send({ method: 'session/update', params: { sessionId, update: event } });
-      const result = prompt(config, sessionId, message, update, cancel.signal, disconnect.signal);
+      let result;
+      if (command) {
+        result = runPreview(config, sessionId, command, update, cancel.signal, disconnect.signal);
+      } else {
+        const message = hostedPrompt(blocks);
+        if (!message.trim()) throw new ProtocolError('Empty prompt');
+        result = prompt(config, sessionId, message, update, cancel.signal, disconnect.signal);
+      }
       session.active = { cancel, result };
       try {
         return await result;
