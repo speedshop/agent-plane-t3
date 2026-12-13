@@ -216,6 +216,7 @@ async function previewClient(t, origin = previewOrigin) {
 test('preview lookup uses the unique running placement and reports all and only matching unexpired records', { timeout: 5000 }, async t => {
   for (const [origin, url, port] of [
     [previewOrigin, previewUrl, 1024],
+    ['https://previews.example.com', `https://${previewId}.previews.example.com/`, 3001],
     ['http://localhost:19451', `http://${previewId}.localhost:19451/`, 65535],
   ]) {
     const { send, next, calls, fixtures } = await previewClient(t, origin);
@@ -230,7 +231,8 @@ test('preview lookup uses the unique running placement and reports all and only 
     const { params: { update } } = await next();
     assert.equal(update.sessionUpdate, 'agent_message_chunk');
     assert.match(update.content.text, /Recorded unexpired previews.*reachability not checked/);
-    assert.deepEqual(update.content.text.match(/^https?:\/\/.*$/gm), urls.slice(0, 6));
+    const addresses = urls.slice(0, 6).map(address => origin.startsWith('https:') ? `\`${address}\`` : address);
+    assert.deepEqual(update.content.text.split('\n').filter(line => line.includes('://')), addresses);
     assert.deepEqual(update.content.text.match(/`ap preview revoke [^`]*`/g),
       ids.slice(0, 6).map(id => `\`ap preview revoke ${sessionId} ${id}\``));
     assert.ok(!update.content.text.includes(stderrSecret));
@@ -246,7 +248,7 @@ test('human, agent-authored and scheduled T3 slash prompts have the same read-on
       fixtures({ 'workspace list': { stdout: running }, 'preview list': {} });
       send(2, 'session/prompt', input('/preview 3000'));
       const { params: { update } } = await next();
-      assert.equal(update.content.text, 'No recorded unexpired preview for port 3000. To start one, run this in your operator terminal:\n\n' +
+      assert.equal(update.content.text, 'No recorded unexpired preview for port 3000. If an earlier start was unconfirmed, revoke its ID or wait for expiry before retrying. To start one, run this in your operator terminal:\n\n' +
         `\`ap preview start ${sessionId} ${sandboxId} 3000\`\n\nThen send \`/preview 3000\` again.`);
       assert.equal((await next()).result.stopReason, 'end_turn');
       send(3, 'session/prompt', input(`/preview revoke ${previewId}`));
