@@ -47,7 +47,9 @@ function validateId(id) {
 
 async function invoke(method, params) {
   if (method === 'initialize') {
-    if (initialized || params.protocolVersion !== 1) throw new ProtocolError('Expected ACP v1 initialization');
+    if (initialized || !Number.isSafeInteger(params.protocolVersion) || params.protocolVersion < 1) {
+      throw new ProtocolError('Expected an ACP version compatible with v1');
+    }
     initialized = true;
     return {
       protocolVersion: 1,

@@ -28,8 +28,10 @@ async function client(t) {
   const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   const next = async () => JSON.parse((await output.next()).value);
   const calls = () => readFileSync(join(home, 'calls'), 'utf8').trim().split('\n');
-  send(0, 'initialize', { protocolVersion: 1 });
-  assert.deepEqual((await next()).result.agentCapabilities.sessionCapabilities.resume, {});
+  send(0, 'initialize', { protocolVersion: 2 });
+  const init = await next();
+  assert.equal(init.result.protocolVersion, 1);
+  assert.deepEqual(init.result.agentCapabilities.sessionCapabilities.resume, {});
   return { send, next, calls };
 }
 
