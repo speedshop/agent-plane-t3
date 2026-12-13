@@ -1,15 +1,25 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { prompt } from '../lib/pi.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
-const { values: { ap, home } } = parseArgs({ options: { ap: { type: 'string' }, home: { type: 'string' } } });
+const { values: { ap, home, provider } } = parseArgs({
+  options: { ap: { type: 'string' }, home: { type: 'string' }, provider: { type: 'boolean' } },
+});
 if (!isAbsolute(ap ?? '') || !isAbsolute(home ?? '')) {
-  console.error('Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client');
+  console.error('Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client [--provider]');
   process.exit(2);
+}
+if (provider) {
+  const commandArgs = [fileURLToPath(import.meta.url), '--ap', ap, '--home', home];
+  const config = { source: 'local', enabled: true, commandPath: process.execPath, commandArgs };
+  const ap_pi = { driver: 'acpRegistry', displayName: 'Agent Plane Pi', enabled: true, config };
+  writeFileSync(1, JSON.stringify({ providerInstances: { ap_pi } }, null, 2) + '\n');
+  process.exit(0);
 }
 const { repository, models } = JSON.parse(readFileSync(join(home, 'client.json'), 'utf8'));
 const model = models?.pi;
