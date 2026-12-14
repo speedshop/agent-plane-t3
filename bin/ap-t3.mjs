@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -459,29 +460,17 @@ async function invoke(method, params) {
         compartment: validated?.compartment ?? sessionCatalog.compartment,
         policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision,
       };
-      const created = await createSession(dispatcherConfig, {
-        project: resolvedTarget.project,
-        repository: resolvedTarget.repository,
-        template: resolvedTarget.template,
-        compartment: resolvedTarget.compartment,
-        policyRevision: resolvedTarget.policyRevision,
-        harness,
-        model: requestedModel,
-        thinkingLevel: requestedThinking,
-      });
-      validateId(created.session_id);
-      if (sessions.has(created.session_id)) {
-        throw new ProtocolError('Unexpected duplicate session', -32000);
-      }
-      sessions.set(created.session_id, {
+      const sessionId = randomBytes(16).toString('hex');
+      sessions.set(sessionId, {
         mode: 'dispatcher',
-        harnessId: created.harness_id,
+        created: false,
+        harnessId: null,
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
         target: resolvedTarget,
         cursor: { lastSequence: 0 },
       });
-      return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId: created.session_id };
+      return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId };
     }
 
     const targetRepository = target.repository ?? repository;
@@ -584,14 +573,16 @@ async function invoke(method, params) {
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
       if (session.mode === 'dispatcher') {
-        const target = session.target ?? defaultTarget;
-        await deleteSession(dispatcherConfig, sessionId, {
-          harnessId: session.harnessId,
-          project: target.project,
-          repository: target.repository,
-          compartment: target.compartment,
-          policyRevision: target.policyRevision,
-        });
+        if (session.created !== false) {
+          const target = session.target ?? defaultTarget;
+          await deleteSession(dispatcherConfig, sessionId, {
+            harnessId: session.harnessId,
+            project: target.project,
+            repository: target.repository,
+            compartment: target.compartment,
+            policyRevision: target.policyRevision,
+          });
+        }
       } else {
         run('discard', sessionId);
       }
@@ -613,21 +604,43 @@ async function invoke(method, params) {
         result = runPreview({ ap, home, previewOrigin }, sessionId, command, update, cancel.signal, disconnect.signal);
       } else if (session.mode === 'dispatcher') {
         const { message, attachments } = extractPromptAndAttachments(blocks, true);
-        result = promptDispatcher(
-          dispatcherConfig,
-          sessionId,
-          {
-            message,
-            harness,
-            model: session.modelId,
-            thinkingLevel: session.thinkingLevel,
-            attachments,
-            cursor: session.cursor,
-          },
-          update,
-          cancel.signal,
-          disconnect.signal,
-        );
+        result = (async () => {
+          let effectiveSessionId = sessionId;
+          if (session.created === false) {
+            const target = session.target ?? defaultTarget;
+            const created = await createSession(dispatcherConfig, {
+              sessionId,
+              project: target.project,
+              repository: target.repository,
+              template: target.template,
+              compartment: target.compartment,
+              policyRevision: target.policyRevision,
+              harness,
+              model: session.modelId,
+              thinkingLevel: session.thinkingLevel,
+              signal: cancel.signal,
+            });
+            validateId(created.session_id);
+            effectiveSessionId = created.session_id;
+            session.created = true;
+            session.harnessId = created.harness_id;
+          }
+          return promptDispatcher(
+            dispatcherConfig,
+            effectiveSessionId,
+            {
+              message,
+              harness,
+              model: session.modelId,
+              thinkingLevel: session.thinkingLevel,
+              attachments,
+              cursor: session.cursor,
+            },
+            update,
+            cancel.signal,
+            disconnect.signal,
+          );
+        })();
       } else {
         const { message } = extractPromptAndAttachments(blocks, false);
         result = prompt({ ap, home, model: session.modelId, previewOrigin }, sessionId, message, update, cancel.signal, disconnect.signal);
