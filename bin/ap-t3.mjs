@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -165,7 +165,91 @@ const dispatcherConfig = hasDispatcher
   : null;
 const harnessMeta = HARNESSES[harness];
 
-if (typeof repository !== 'string' || !repository.trim()) {
+const MAX_PROJECT_CONFIG_BYTES = 16 * 1024;
+const GH_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+
+function optionalNonEmptyString(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readDotAgentPlaneJson(cwd) {
+  const filePath = join(cwd, '.agent-plane.json');
+  let stat;
+  try {
+    stat = statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_PROJECT_CONFIG_BYTES) return null;
+  let parsed;
+  try {
+    const raw = readFileSync(filePath);
+    if (raw.byteLength > MAX_PROJECT_CONFIG_BYTES) return null;
+    parsed = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const targetProject = optionalNonEmptyString(parsed.project);
+  const targetRepository = optionalNonEmptyString(parsed.repository);
+  const targetTemplate = optionalNonEmptyString(parsed.template);
+  if (!targetProject && !targetRepository && !targetTemplate) return null;
+  return { project: targetProject, repository: targetRepository, template: targetTemplate };
+}
+
+function parseGhRepoFromCwd(cwd) {
+  const normalized = cwd.replace(/\/+$/, '');
+  const match = /\/gh\/([^/]+)\/([^/]+)$/.exec(normalized);
+  if (!match) return null;
+  const [, owner, repo] = match;
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  if (!GH_SLUG_SEGMENT.test(owner) || !GH_SLUG_SEGMENT.test(repo)) return null;
+  return `${owner}/${repo}`;
+}
+
+function resolveTargetFromCwd(cwd, fallback) {
+  const cleanCwd = optionalNonEmptyString(cwd);
+  if (cleanCwd) {
+    const fileConfig = readDotAgentPlaneJson(cleanCwd);
+    if (fileConfig) {
+      if (fileConfig.project || fileConfig.repository) {
+        return {
+          project: fileConfig.project,
+          repository: fileConfig.repository,
+          template: fileConfig.template,
+        };
+      }
+      const ghRepo = parseGhRepoFromCwd(cleanCwd);
+      if (ghRepo) {
+        return { project: undefined, repository: ghRepo, template: fileConfig.template };
+      }
+      return {
+        project: fallback.project,
+        repository: fallback.repository,
+        template: fileConfig.template,
+      };
+    }
+    const ghRepo = parseGhRepoFromCwd(cleanCwd);
+    if (ghRepo) {
+      return { project: undefined, repository: ghRepo, template: undefined };
+    }
+  }
+  return {
+    project: fallback.project,
+    repository: fallback.repository,
+    template: fallback.template,
+  };
+}
+
+const defaultTarget = {
+  project: optionalNonEmptyString(project),
+  repository: optionalNonEmptyString(repository),
+  template: optionalNonEmptyString(template),
+};
+
+if (!defaultTarget.repository && !(hasDispatcher && defaultTarget.project)) {
   throw new Error(`Configure a repository and a hosted ${harness} model in client.json`);
 }
 
@@ -179,12 +263,13 @@ const disconnect = new AbortController();
 let initialized = false;
 let interactive = false;
 
-async function refreshCatalog() {
+async function refreshCatalog(target = defaultTarget) {
   if (!dispatcherConfig) return catalog;
   try {
-    const live = await discoverModels(dispatcherConfig, harness, { repository, project, template });
+    const live = await discoverModels(dispatcherConfig, harness, target);
     if (live.models.length > 0) {
-      catalog = live;
+      if (target === defaultTarget) catalog = live;
+      return live;
     }
   } catch {
     // Keep last known catalog or static fallback when Dispatcher is unreachable.
@@ -228,27 +313,28 @@ function buildSetup(currentCatalog, currentModelId, currentThinkingLevel) {
   };
 }
 
-async function validateSelection(modelId, thinkingLevel) {
+async function validateSelection(modelId, thinkingLevel, target = defaultTarget, currentCatalog = catalog) {
   if (typeof modelId !== 'string' || !modelId.trim()) {
     throw new ProtocolError('Model is required', -32602);
   }
   if (dispatcherConfig) {
-    await validateModelSelection(dispatcherConfig, {
+    return validateModelSelection(dispatcherConfig, {
       harness,
       model: modelId,
       thinkingLevel,
-      repository,
-      project,
+      repository: target.repository,
+      project: target.project,
+      template: target.template,
     });
-    return;
   }
-  const found = catalog.models.find(m => m.modelId === modelId);
+  const found = currentCatalog.models.find(m => m.modelId === modelId);
   if (!found) throw new ProtocolError('Model is fixed by the appliance');
   if (thinkingLevel !== undefined && thinkingLevel !== null && thinkingLevel !== '') {
     if (found.thinkingLevels.length === 0 || !found.thinkingLevels.includes(thinkingLevel)) {
       throw new ProtocolError(`Unsupported thinking level '${thinkingLevel}' for model '${modelId}'`);
     }
   }
+  return { valid: true, model: modelId, thinkingLevel };
 }
 
 function run(...args) {
@@ -358,19 +444,30 @@ async function invoke(method, params) {
   }
   if (!initialized) throw new ProtocolError('Initialize first', -32600);
   if (method === 'session/new') {
-    await refreshCatalog();
-    const requestedModel = params.modelId ?? params.model ?? catalog.defaultModelId;
-    const selectedEntry = catalog.models.find(m => m.modelId === requestedModel);
+    const target = resolveTargetFromCwd(params.cwd, defaultTarget);
+    const sessionCatalog = await refreshCatalog(target);
+    const requestedModel = params.modelId ?? params.model ?? sessionCatalog.defaultModelId;
+    const selectedEntry = sessionCatalog.models.find(m => m.modelId === requestedModel);
     const requestedThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
-    await validateSelection(requestedModel, requestedThinking);
+    const validated = await validateSelection(requestedModel, requestedThinking, target, sessionCatalog);
 
     if (dispatcherConfig) {
+      const resolvedTarget = {
+        project: validated?.project ?? sessionCatalog.project ?? target.project,
+        repository: target.repository,
+        template: target.template,
+        compartment: validated?.compartment ?? sessionCatalog.compartment,
+        policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision,
+      };
       const created = await createSession(dispatcherConfig, {
-        repository,
+        project: resolvedTarget.project,
+        repository: resolvedTarget.repository,
+        template: resolvedTarget.template,
+        compartment: resolvedTarget.compartment,
+        policyRevision: resolvedTarget.policyRevision,
         harness,
         model: requestedModel,
         thinkingLevel: requestedThinking,
-        template,
       });
       validateId(created.session_id);
       if (sessions.has(created.session_id)) {
@@ -381,12 +478,14 @@ async function invoke(method, params) {
         harnessId: created.harness_id,
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
+        target: resolvedTarget,
         cursor: { lastSequence: 0 },
       });
-      return { ...buildSetup(catalog, requestedModel, requestedThinking), sessionId: created.session_id };
+      return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId: created.session_id };
     }
 
-    const intent = JSON.parse(run('new', '--github', repository, '--harness', harness, '--interface', 'rpc', '--defer'));
+    const targetRepository = target.repository ?? repository;
+    const intent = JSON.parse(run('new', '--github', targetRepository, '--harness', harness, '--interface', 'rpc', '--defer'));
     validateId(intent.session_id);
     if (intent.harness !== harness || intent.interface !== 'rpc' || intent.model_id !== requestedModel || sessions.has(intent.session_id)) {
       throw new ProtocolError('Unexpected deferred session', -32000);
@@ -395,68 +494,80 @@ async function invoke(method, params) {
       mode: 'ap',
       modelId: requestedModel,
       thinkingLevel: requestedThinking,
+      target,
     });
-    return { ...buildSetup(catalog, requestedModel, requestedThinking), sessionId: intent.session_id };
+    return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId: intent.session_id };
   }
   if (!method.startsWith('session/')) throw new ProtocolError('Method not found', -32601);
   const { sessionId } = params;
   validateId(sessionId);
   if (method === 'session/resume') {
-    await refreshCatalog();
-    if (!sessions.has(sessionId)) {
-      const defaultEntry = catalog.models.find(m => m.modelId === catalog.defaultModelId) ?? catalog.models[0];
+    const existing = sessions.get(sessionId);
+    const target = existing?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
+    const sessionCatalog = await refreshCatalog(target);
+    if (!existing) {
+      const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
       sessions.set(sessionId, {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
         modelId: defaultEntry?.modelId,
         thinkingLevel: defaultEntry?.defaultThinkingLevel,
+        target: {
+          project: sessionCatalog.project ?? target.project,
+          repository: target.repository,
+          template: target.template,
+          compartment: sessionCatalog.compartment ?? target.compartment,
+          policyRevision: sessionCatalog.policyRevision ?? target.policyRevision,
+        },
         cursor: { lastSequence: 0 },
       });
     }
-    const existing = sessions.get(sessionId);
-    return buildSetup(catalog, existing.modelId, existing.thinkingLevel);
+    const resumed = sessions.get(sessionId);
+    return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
   }
   const session = sessions.get(sessionId);
   if (!session) throw new ProtocolError('Open the session first');
   switch (method) {
     case 'session/set_model': {
-      await refreshCatalog();
+      const target = session.target ?? defaultTarget;
+      const sessionCatalog = await refreshCatalog(target);
       const nextModel = params.modelId;
-      const entry = catalog.models.find(m => m.modelId === nextModel);
+      const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
       let nextThinking = session.thinkingLevel;
       if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
         nextThinking = entry.defaultThinkingLevel ?? entry.thinkingLevels[0];
       } else if (entry && entry.thinkingLevels.length === 0) {
         nextThinking = undefined;
       }
-      await validateSelection(nextModel, nextThinking);
+      await validateSelection(nextModel, nextThinking, target, sessionCatalog);
       session.modelId = nextModel;
       session.thinkingLevel = nextThinking;
       return {};
     }
     case 'session/set_config_option': {
-      await refreshCatalog();
+      const target = session.target ?? defaultTarget;
+      const sessionCatalog = await refreshCatalog(target);
       if (params.configId === 'model') {
         const nextModel = params.value;
-        const entry = catalog.models.find(m => m.modelId === nextModel);
+        const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
         let nextThinking = session.thinkingLevel;
         if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
           nextThinking = entry.defaultThinkingLevel ?? entry.thinkingLevels[0];
         } else if (entry && entry.thinkingLevels.length === 0) {
           nextThinking = undefined;
         }
-        await validateSelection(nextModel, nextThinking);
+        await validateSelection(nextModel, nextThinking, target, sessionCatalog);
         session.modelId = nextModel;
         session.thinkingLevel = nextThinking;
-        return { configOptions: buildSetup(catalog, session.modelId, session.thinkingLevel).configOptions };
+        return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       if (params.configId === 'thinking_level') {
         const nextThinking = params.value;
         if (typeof nextThinking !== 'string' || !nextThinking.trim()) {
           throw new ProtocolError('Unsupported option');
         }
-        await validateSelection(session.modelId, nextThinking);
+        await validateSelection(session.modelId, nextThinking, target, sessionCatalog);
         session.thinkingLevel = nextThinking;
-        return { configOptions: buildSetup(catalog, session.modelId, session.thinkingLevel).configOptions };
+        return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       throw new ProtocolError('Unsupported option');
     }
@@ -473,7 +584,14 @@ async function invoke(method, params) {
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
       if (session.mode === 'dispatcher') {
-        await deleteSession(dispatcherConfig, sessionId, { harnessId: session.harnessId, repository });
+        const target = session.target ?? defaultTarget;
+        await deleteSession(dispatcherConfig, sessionId, {
+          harnessId: session.harnessId,
+          project: target.project,
+          repository: target.repository,
+          compartment: target.compartment,
+          policyRevision: target.policyRevision,
+        });
       } else {
         run('discard', sessionId);
       }
