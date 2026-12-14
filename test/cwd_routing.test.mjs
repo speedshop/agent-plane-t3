@@ -133,10 +133,23 @@ async function startRoutingDispatcher(t) {
 
     if (req.method === 'POST' && parsed.pathname === '/v1/sessions') {
       sessionCounter += 1;
-      const sessionId = sessionCounter.toString(16).padStart(32, '0');
+      const requestedId = body.session_id ?? (body.launch ? decodeJwsClaims(body.launch).session_id : null);
+      const sessionId = requestedId ?? sessionCounter.toString(16).padStart(32, '0');
       const harnessId = `harness_${sessionCounter}`;
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ session_id: sessionId, harness_id: harnessId }));
+      return;
+    }
+
+    if (req.method === 'POST' && /^\/v1\/sessions\/[0-9a-f]{32}\/invocations$/.test(parsed.pathname)) {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: `inv_${sessionCounter}` }));
+      return;
+    }
+
+    if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/events$/.test(parsed.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('id: 1\nevent: invocation_complete\ndata: {}\n\n');
       return;
     }
 
@@ -266,21 +279,10 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       assert.equal(acmeValidateReq.body.project, 'acme');
       assert.equal(acmeValidateReq.body.repository, 'acme/portal');
       assert.equal(acmeValidateReq.body.template, 'acme-custom');
-      const acmeCreateReq = disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions');
-      if (signed) {
-        const claims = decodeJwsClaims(acmeCreateReq.body.launch);
-        assert.equal(claims.project, 'acme');
-        assert.equal(claims.repository, 'acme/portal');
-        assert.equal(claims.template, 'acme-custom');
-        assert.equal(claims.compartment, 'client-acme');
-        assert.equal(claims.policy_revision, 'rev-acme');
-      } else {
-        assert.equal(acmeCreateReq.body.project, 'acme');
-        assert.equal(acmeCreateReq.body.repository, 'acme/portal');
-        assert.equal(acmeCreateReq.body.template, 'acme-custom');
-      }
+      // Deferred launch: POST /v1/sessions is not sent until the first prompt
+      assert.equal(disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions'), undefined);
 
-      // session/set_config_option, session/resume, and session/delete use the session's target
+      // session/set_config_option, session/resume, session/prompt, and session/delete use the session's target
       disp.requests.length = 0;
       send(2, 'session/set_config_option', { sessionId: acmeSessionId, configId: 'model', value: 'acme-fast' });
       const switched = await next();
@@ -293,6 +295,28 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       const resumed = await next();
       assert.equal(resumed.result.models.currentModelId, 'acme-fast');
       assert.equal(disp.requests.find(r => r.path === '/v1/models').query.project, 'acme');
+
+      // First prompt triggers POST /v1/sessions with the switched model ('acme-fast')
+      disp.requests.length = 0;
+      send(31, 'session/prompt', { sessionId: acmeSessionId, prompt: [{ type: 'text', text: 'hi' }] });
+      let acmePromptRes;
+      while ((acmePromptRes = await next()).id !== 31) {}
+      assert.equal(acmePromptRes.result.stopReason, 'end_turn');
+      const acmeCreateReq = disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions');
+      if (signed) {
+        const claims = decodeJwsClaims(acmeCreateReq.body.launch);
+        assert.equal(claims.project, 'acme');
+        assert.equal(claims.repository, 'acme/portal');
+        assert.equal(claims.template, 'acme-custom');
+        assert.equal(claims.compartment, 'client-acme');
+        assert.equal(claims.policy_revision, 'rev-acme');
+        assert.equal(claims.model_id, 'acme-fast');
+      } else {
+        assert.equal(acmeCreateReq.body.project, 'acme');
+        assert.equal(acmeCreateReq.body.repository, 'acme/portal');
+        assert.equal(acmeCreateReq.body.template, 'acme-custom');
+        assert.equal(acmeCreateReq.body.model_id, 'acme-fast');
+      }
 
       disp.requests.length = 0;
       send(4, 'session/delete', { sessionId: acmeSessionId });
@@ -325,6 +349,8 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       assert.equal(notesValidateReq.body.project, 'notes-app');
       assert.equal(notesValidateReq.body.repository, undefined);
       assert.equal(notesValidateReq.body.template, 'notes-tpl');
+      send(51, 'session/prompt', { sessionId: notesSessionId, prompt: [{ type: 'text', text: 'hi' }] });
+      while ((await next()).id !== 51) {}
       const notesCreateReq = disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions');
       if (signed) {
         const claims = decodeJwsClaims(notesCreateReq.body.launch);
@@ -362,6 +388,8 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       assert.equal(ghValidateReq.body.repository, 'example-org/widget');
       assert.equal(ghValidateReq.body.project, undefined);
       assert.equal(ghValidateReq.body.template, undefined);
+      send(71, 'session/prompt', { sessionId: ghRes.result.sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+      while ((await next()).id !== 71) {}
       const ghCreateReq = disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions');
       if (signed) {
         const claims = decodeJwsClaims(ghCreateReq.body.launch);
