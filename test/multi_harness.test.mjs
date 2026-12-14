@@ -1,0 +1,642 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { getUsage } from '../lib/dispatcher.mjs';
+import { validateImageDataUri, validateInlineHtml } from '../lib/html_sanitize.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const local = name => fileURLToPath(new URL('../' + name, import.meta.url));
+const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const PNG_DATA_URI = `data:image/png;base64,${PNG_BASE64}`;
+
+const CATALOG = {
+  pi: {
+    default_model: 'pi-sonnet',
+    models: [
+      { id: 'pi-sonnet', name: 'Pi Sonnet', thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium' },
+      { id: 'pi-haiku', name: 'Pi Haiku', thinking_levels: ['low'], default_thinking_level: 'low' },
+    ],
+  },
+  claude: {
+    default_model: 'claude-sonnet-4-5',
+    models: [
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium' },
+      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', thinking_levels: ['medium', 'high'], default_thinking_level: 'high' },
+    ],
+  },
+  codex: {
+    default_model: 'gpt-5-codex',
+    models: [
+      { id: 'gpt-5-codex', name: 'GPT-5 Codex', thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium' },
+    ],
+  },
+  agy: {
+    default_model: 'gemini-2.5-pro',
+    models: [
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', thinking_levels: ['low', 'high'], default_thinking_level: 'high' },
+    ],
+  },
+};
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      resolve(text ? JSON.parse(text) : {});
+    });
+    req.on('error', reject);
+  });
+}
+
+async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'secret-op-token', streamMode = 'sse' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ap-disp-'));
+  const requests = [];
+  const activeStreams = new Map();
+  const sessionHarnesses = new Map();
+  let sessionCounter = 0;
+  let invocationCounter = 0;
+  let attachmentCounter = 0;
+
+  const server = http.createServer(async (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    const auth = req.headers.authorization;
+    if (expectedToken && auth !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+
+    const body = req.method === 'POST' ? await readBody(req) : undefined;
+    requests.push({ method: req.method, path: parsed.pathname, query: Object.fromEntries(parsed.searchParams), body });
+
+    // GET /v1/models?harness=<h>
+    if (req.method === 'GET' && parsed.pathname === '/v1/models') {
+      const harness = parsed.searchParams.get('harness');
+      const entry = CATALOG[harness];
+      if (!entry) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Unknown harness ${harness}` }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(entry));
+      return;
+    }
+
+    // POST /v1/models/validate
+    if (req.method === 'POST' && parsed.pathname === '/v1/models/validate') {
+      const { harness, model, thinking_level: thinkingLevel } = body;
+      const entry = CATALOG[harness];
+      const found = entry?.models.find(m => m.id === model);
+      if (!found) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: `Model '${model}' is not allowed for harness '${harness}'` }));
+        return;
+      }
+      if (thinkingLevel && !found.thinking_levels.includes(thinkingLevel)) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: `Thinking level '${thinkingLevel}' is invalid for '${model}'` }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ valid: true, harness, model, thinking_level: thinkingLevel }));
+      return;
+    }
+
+    // POST /v1/sessions
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions') {
+      sessionCounter += 1;
+      const sessionId = sessionCounter.toString(16).padStart(32, '0');
+      sessionHarnesses.set(sessionId, body.harness);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: sessionId,
+        harness: body.harness,
+        model_id: body.model_id,
+        thinking_level: body.thinking_level,
+      }));
+      return;
+    }
+
+    // DELETE /v1/sessions/:id
+    if (req.method === 'DELETE' && /^\/v1\/sessions\/[0-9a-f]{32}$/.test(parsed.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ deleted: true }));
+      return;
+    }
+
+    // POST /v1/sessions/:id/attachments
+    if (req.method === 'POST' && /^\/v1\/sessions\/[0-9a-f]{32}\/attachments$/.test(parsed.pathname)) {
+      attachmentCounter += 1;
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ attachment_id: `att_${attachmentCounter}` }));
+      return;
+    }
+
+    // GET /v1/sessions/:id/usage
+    if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/usage$/.test(parsed.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ input_tokens: 120, output_tokens: 45, cost_usd: 0.0021 }));
+      return;
+    }
+
+    // POST /v1/sessions/:id/invocations
+    const invokeMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations$/.exec(parsed.pathname);
+    if (req.method === 'POST' && invokeMatch) {
+      invocationCounter += 1;
+      const invocationId = `inv_${invocationCounter}`;
+      const sessionHarness = sessionHarnesses.get(invokeMatch[1]);
+      const attachmentIds = (body.attachments ?? []).map(a => (typeof a === 'string' ? a : a.attachment_id ?? a.sha256));
+      activeStreams.set(invocationId, { prompt: body.prompt, harness: sessionHarness, model: body.model, attachments: attachmentIds, res: null });
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: invocationId }));
+      return;
+    }
+
+    // POST /v1/sessions/:id/invocations/:inv_id/cancel
+    const cancelMatch = /^\/v1\/sessions\/[0-9a-f]{32}\/invocations\/([^/]+)\/cancel$/.exec(parsed.pathname);
+    if (req.method === 'POST' && cancelMatch) {
+      const invId = decodeURIComponent(cancelMatch[1]);
+      const state = activeStreams.get(invId);
+      if (state?.res && !state.res.writableEnded) {
+        const event = { type: 'invocation_end', status: 'cancelled', stop_reason: 'cancelled' };
+        if (streamMode === 'sse') {
+          state.res.write(`event: invocation_end\ndata: ${JSON.stringify(event)}\n\n`);
+        } else {
+          state.res.write(JSON.stringify(event) + '\n');
+        }
+        state.res.end();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+
+    // GET /v1/sessions/:id/events?invocation_id=...
+    if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/events$/.test(parsed.pathname)) {
+      const invId = parsed.searchParams.get('invocation_id');
+      const state = activeStreams.get(invId);
+      if (!state) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unknown invocation' }));
+        return;
+      }
+      state.res = res;
+
+      const writeEvent = event => {
+        if (streamMode === 'sse') {
+          res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        } else {
+          res.write(JSON.stringify(event) + '\n');
+        }
+      };
+
+      res.writeHead(200, {
+        'Content-Type': streamMode === 'sse' ? 'text/event-stream' : 'application/x-ndjson',
+        'Cache-Control': 'no-cache',
+      });
+
+      if (state.prompt === 'wait-for-cancel') {
+        writeEvent({ type: 'tool_call', tool_call_id: 'tc_wait', tool_name: 'bash', input: { command: 'sleep 30' } });
+        return;
+      }
+
+      if (state.prompt === 'html-bad-external') {
+        writeEvent({
+          type: 'tool_call',
+          tool_call_id: 'tc_html_bad',
+          tool_name: 'html_preview',
+          input: { html: '<img src="https://evil.example/pixel.png">' },
+        });
+        writeEvent({ type: 'tool_result', tool_call_id: 'tc_html_bad', output: 'should be ignored' });
+        writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+        res.end();
+        return;
+      }
+
+      if (state.prompt === 'html-bad-local') {
+        writeEvent({
+          type: 'tool_call',
+          tool_call_id: 'tc_html_local',
+          tool_name: 'html_render',
+          input: { html: '<img src="/etc/passwd">' },
+        });
+        writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+        res.end();
+        return;
+      }
+
+      if (state.prompt === 'html-good-inline') {
+        writeEvent({
+          type: 'tool_call',
+          tool_call_id: 'tc_html_ok',
+          tool_name: 'html_preview',
+          input: { html: `<div><h1>Hello</h1><img src="${PNG_DATA_URI}"></div>` },
+        });
+        writeEvent({ type: 'tool_result', tool_call_id: 'tc_html_ok', output: 'rendered' });
+        writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+        res.end();
+        return;
+      }
+
+      writeEvent({ type: 'session_info_update', title: `${state.harness}: ${state.prompt.slice(0, 20)}` });
+      writeEvent({ type: 'thinking_delta', delta: 'planning...' });
+      writeEvent({ type: 'tool_call', tool_call_id: 'tc_1', tool_name: 'read', input: { path: 'README.md' } });
+      writeEvent({ type: 'tool_result', tool_call_id: 'tc_1', output: 'file contents' });
+      writeEvent({ type: 'diff', tool_call_id: 'tc_diff', path: 'src/app.js', old_text: 'old()', new_text: 'new()' });
+      writeEvent({ type: 'text_delta', delta: `[${state.harness}:${state.model}] ` });
+      writeEvent({
+        type: 'text_delta',
+        delta: state.attachments.length ? `${state.prompt} (attachments=${state.attachments.join(',')})` : state.prompt,
+      });
+      writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+      res.end();
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+
+  let dispatcherUrl;
+  if (transport === 'unix') {
+    const socketPath = join(dir, 'dispatcher.sock');
+    await new Promise(resolve => server.listen(socketPath, resolve));
+    dispatcherUrl = `unix://${socketPath}`;
+  } else {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    dispatcherUrl = `http://127.0.0.1:${port}`;
+  }
+
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  return { dispatcherUrl, requests, token: expectedToken };
+}
+
+async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-op-token', staticModels } = {}) {
+  const home = mkdtempSync(join(tmpdir(), `ap-t3-${harness}-`));
+  const clientJson = { repository: 'owner/repo' };
+  if (dispatcherUrl) clientJson.dispatcher_url = dispatcherUrl;
+  if (staticModels) clientJson.models = staticModels;
+  writeFileSync(join(home, 'client.json'), JSON.stringify(clientJson));
+  if (token) writeFileSync(join(home, 'operator.token'), token + '\n');
+
+  const proc = spawn(
+    process.execPath,
+    [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', harness],
+    { stdio: ['pipe', 'pipe', 'pipe'], cwd: home },
+  );
+  let stderr = '';
+  proc.stderr.on('data', chunk => { stderr += chunk; });
+  const closed = once(proc, 'close');
+
+  t.after(async () => {
+    proc.stdin.end();
+    const [status] = await closed;
+    rmSync(home, { recursive: true, force: true });
+    assert.equal(status, 0, stderr);
+    assert.equal(stderr, '');
+  });
+
+  const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const next = async () => JSON.parse((await output.next()).value);
+
+  send(0, 'initialize', { protocolVersion: 1, clientInfo: { name: 't3-code', version: '0.1.13' } });
+  const init = await next();
+  return { send, next, init, home };
+}
+
+test('--provider and --provider-all emit all 4 harnesses with live discovery and offline fallback', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const home = mkdtempSync(join(tmpdir(), 'ap-t3-prov-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, 'client.json'), JSON.stringify({
+    repository: 'owner/repo',
+    dispatcher_url: disp.dispatcherUrl,
+    models: { pi: 'static-pi', claude: 'static-claude', codex: 'static-codex', agy: 'static-agy' },
+  }));
+  writeFileSync(join(home, 'operator.token'), disp.token);
+
+  // --provider-all with live Dispatcher
+  const { stdout: allRaw } = await execFileAsync(process.execPath, [
+    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--provider-all',
+  ], { encoding: 'utf8' });
+  const allOut = JSON.parse(allRaw);
+  assert.deepEqual(Object.keys(allOut.providerInstances).sort(), ['ap_agy', 'ap_claude', 'ap_codex', 'ap_pi']);
+  assert.equal(allOut.providerInstances.ap_claude.displayName, 'Agent Plane Claude');
+  assert.ok(allOut.providerInstances.ap_claude.config.commandArgs.includes('claude'));
+  assert.equal(allOut.providerInstances.ap_claude.models.currentModelId, 'claude-sonnet-4-5');
+  assert.deepEqual(allOut.providerInstances.ap_claude.models.availableModels.map(m => m.modelId), ['claude-sonnet-4-5', 'claude-opus-4-1']);
+  assert.equal(allOut.providerInstances.ap_codex.models.currentModelId, 'gpt-5-codex');
+  assert.equal(allOut.providerInstances.ap_agy.models.currentModelId, 'gemini-2.5-pro');
+
+  // --provider with single harness
+  const { stdout: singleRaw } = await execFileAsync(process.execPath, [
+    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'codex', '--provider',
+  ], { encoding: 'utf8' });
+  const singleOut = JSON.parse(singleRaw);
+  assert.deepEqual(Object.keys(singleOut.providerInstances), ['ap_codex']);
+
+  // Offline fallback when Dispatcher is unreachable
+  writeFileSync(join(home, 'client.json'), JSON.stringify({
+    repository: 'owner/repo',
+    dispatcher_url: 'unix:///tmp/nonexistent-ap-dispatcher-socket.sock',
+    models: { claude: 'fallback-claude-model' },
+  }));
+  const { stdout: offlineRaw } = await execFileAsync(process.execPath, [
+    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'claude', '--provider',
+  ], { encoding: 'utf8' });
+  const offlineOut = JSON.parse(offlineRaw);
+  assert.equal(offlineOut.providerInstances.ap_claude.models.currentModelId, 'fallback-claude-model');
+
+  // Reject unknown --harness with exit code 2
+  await assert.rejects(
+    execFileAsync(process.execPath, [
+      local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'unknown', '--provider',
+    ]),
+    err => err.code === 2,
+  );
+});
+
+test('all 4 harnesses (pi, claude, codex, agy) stream normalized SSE events over unix and http transports', { timeout: 15000 }, async t => {
+  const unixDisp = await startFakeDispatcher(t, { transport: 'unix', streamMode: 'sse' });
+  const httpDisp = await startFakeDispatcher(t, { transport: 'http', streamMode: 'ndjson' });
+
+  const cases = [
+    { harness: 'pi', disp: unixDisp, expectedModel: 'pi-sonnet', title: 'Agent Plane (Pi)' },
+    { harness: 'claude', disp: unixDisp, expectedModel: 'claude-sonnet-4-5', title: 'Agent Plane (Claude)' },
+    { harness: 'codex', disp: httpDisp, expectedModel: 'gpt-5-codex', title: 'Agent Plane (Codex)' },
+    { harness: 'agy', disp: httpDisp, expectedModel: 'gemini-2.5-pro', title: 'Agent Plane (agy)' },
+  ];
+
+  for (const { harness, disp, expectedModel, title } of cases) {
+    await t.test(`harness=${harness}`, async sub => {
+      const { send, next, init } = await spawnClient(sub, { harness, dispatcherUrl: disp.dispatcherUrl });
+      assert.equal(init.result.agentInfo.title, title);
+      assert.equal(init.result.agentCapabilities.promptCapabilities.image, true);
+
+      send(1, 'session/new', {});
+      const created = await next();
+      const sessionId = created.result.sessionId;
+      assert.match(sessionId, /^[0-9a-f]{32}$/);
+      assert.equal(created.result.models.currentModelId, expectedModel);
+      const thinkingOpt = created.result.configOptions.find(o => o.id === 'thinking_level');
+      assert.ok(thinkingOpt, 'thinking_level configOption advertised');
+
+      send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello world' }] });
+      const updates = [];
+      let reply;
+      while (true) {
+        const msg = await next();
+        if (msg.id === 2) {
+          reply = msg;
+          break;
+        }
+        updates.push(msg.params.update);
+      }
+
+      assert.equal(reply.result.stopReason, 'end_turn');
+      assert.ok(updates.some(u => u.sessionUpdate === 'session_info_update' && u.title.startsWith(`${harness}:`)));
+      assert.ok(updates.some(u => u.sessionUpdate === 'agent_thought_chunk' && u.content.text === 'planning...'));
+      assert.ok(updates.some(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'tc_1' && u.title === 'read'));
+      assert.ok(updates.some(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_1' && u.status === 'completed'));
+      const diffUpdate = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.content?.[0]?.type === 'diff');
+      assert.ok(diffUpdate, 'diff update emitted');
+      assert.equal(diffUpdate.content[0].path, 'src/app.js');
+      assert.equal(diffUpdate.content[0].oldText, 'old()');
+      assert.equal(diffUpdate.content[0].newText, 'new()');
+      const fullText = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
+      assert.equal(fullText, `[${harness}:${expectedModel}] hello world`);
+
+      // Verify usage endpoint helper works against Dispatcher
+      const usage = await getUsage({ dispatcherUrl: disp.dispatcherUrl, token: disp.token }, sessionId);
+      assert.equal(usage.input_tokens, 120);
+
+      send(3, 'session/delete', { sessionId });
+      assert.deepEqual((await next()).result, {});
+    });
+  }
+});
+
+test('up-front validation rejects invalid (harness, model, thinking_level) before creating or mutating a session', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const { send, next } = await spawnClient(t, { harness: 'claude', dispatcherUrl: disp.dispatcherUrl });
+
+  // Invalid model on session/new -> rejected BEFORE POST /v1/sessions
+  send(1, 'session/new', { modelId: 'gpt-5-codex' });
+  const badModel = await next();
+  assert.equal(badModel.error.code, -32602);
+  assert.match(badModel.error.message, /not allowed/);
+  assert.equal(disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions').length, 0);
+
+  // Invalid thinking_level on session/new -> rejected BEFORE POST /v1/sessions
+  send(2, 'session/new', { modelId: 'claude-opus-4-1', thinkingLevel: 'low' });
+  const badThinking = await next();
+  assert.equal(badThinking.error.code, -32602);
+  assert.match(badThinking.error.message, /Thinking level 'low' is invalid/);
+  assert.equal(disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions').length, 0);
+
+  // Valid session/new succeeds
+  send(3, 'session/new', { modelId: 'claude-sonnet-4-5', thinkingLevel: 'medium' });
+  const ok = await next();
+  const sessionId = ok.result.sessionId;
+  assert.match(sessionId, /^[0-9a-f]{32}$/);
+
+  // Switching to valid model & thinking level succeeds
+  send(4, 'session/set_model', { sessionId, modelId: 'claude-opus-4-1' });
+  assert.deepEqual((await next()).result, {});
+
+  // Switching to invalid thinking level for opus ('low') is rejected
+  send(5, 'session/set_config_option', { sessionId, configId: 'thinking_level', value: 'low' });
+  const badSwitch = await next();
+  assert.equal(badSwitch.error.code, -32602);
+
+  // Switching to valid thinking level ('high') succeeds
+  send(6, 'session/set_config_option', { sessionId, configId: 'thinking_level', value: 'high' });
+  const okSwitch = await next();
+  assert.equal(okSwitch.result.configOptions.find(o => o.id === 'thinking_level').currentValue, 'high');
+});
+
+test('mid-flight cancel calls Dispatcher cancel endpoint and settles as cancelled', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const { send, next } = await spawnClient(t, { harness: 'claude', dispatcherUrl: disp.dispatcherUrl });
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'wait-for-cancel' }] });
+  const firstUpdate = await next();
+  assert.equal(firstUpdate.params.update.sessionUpdate, 'tool_call');
+  assert.equal(firstUpdate.params.update.toolCallId, 'tc_wait');
+
+  send(undefined, 'session/cancel', { sessionId });
+  const remaining = [];
+  let promptReply;
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) {
+      promptReply = msg;
+      break;
+    }
+    remaining.push(msg.params.update);
+  }
+  assert.equal(promptReply.result.stopReason, 'cancelled');
+  assert.ok(remaining.some(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_wait' && u.status === 'failed'));
+  assert.ok(disp.requests.some(r => r.method === 'POST' && r.path.endsWith('/cancel')));
+});
+
+test('image attachments forward base64 data:image/* URIs and reject external URLs / local paths', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'http' });
+  const { send, next } = await spawnClient(t, { harness: 'agy', dispatcherUrl: disp.dispatcherUrl });
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  // Reject external HTTPS URL, HTTP URL, file://, local path, and non-image data: URI
+  for (const badUri of [
+    'https://evil.example/img.png',
+    'http://evil.example/img.jpg',
+    'file:///etc/passwd',
+    '/etc/passwd',
+    'data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4=',
+  ]) {
+    send(2, 'session/prompt', {
+      sessionId,
+      prompt: [
+        { type: 'text', text: 'inspect this' },
+        { type: 'image', uri: badUri },
+      ],
+    });
+    const res = await next();
+    assert.equal(res.error.code, -32602, `expected -32602 for ${badUri}`);
+  }
+  assert.equal(disp.requests.filter(r => r.path.endsWith('/attachments')).length, 0);
+
+  // Forward valid base64 data:image/png URI
+  send(3, 'session/prompt', {
+    sessionId,
+    prompt: [
+      { type: 'text', text: 'describe screenshot' },
+      { type: 'image', uri: PNG_DATA_URI, filename: 'shot.png' },
+    ],
+  });
+  const updates = [];
+  let reply;
+  while (true) {
+    const msg = await next();
+    if (msg.id === 3) {
+      reply = msg;
+      break;
+    }
+    updates.push(msg.params.update);
+  }
+  assert.equal(reply.result.stopReason, 'end_turn');
+  const fullText = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
+  assert.match(fullText, /attachments=att_1/);
+  const attReq = disp.requests.find(r => r.path.endsWith('/attachments'));
+  assert.equal(attReq.body.data_uri, PNG_DATA_URI);
+  assert.equal(attReq.body.media_type, undefined);
+});
+
+test('html_preview and html_render enforce inline-only HTML and reject external/local image URLs', { timeout: 10000 }, async t => {
+  // Unit-level checks on lib/html_sanitize.mjs
+  assert.equal(validateInlineHtml(`<p>ok</p><img src="${PNG_DATA_URI}">`).ok, true);
+  assert.equal(validateImageDataUri(PNG_DATA_URI).mediaType, 'image/png');
+
+  for (const badPayload of [
+    { path: '/etc/passwd' },
+    { file: '/tmp/preview.html', html: '<p>hi</p>' },
+    '<img src="https://evil.example/leak.png">',
+    '<img src="http://evil.example/leak.png">',
+    '<img src="//evil.example/leak.png">',
+    '<img src="file:///etc/passwd">',
+    '<img src="/etc/passwd">',
+    '<img src="./local.png">',
+    '<img src="&#104;ttps://evil.example/entity.png">',
+    '<img srcset="https://evil.example/a.png 1x">',
+    '<div style="background: url(https://evil.example/bg.png)"></div>',
+    '<style>@import "https://evil.example/x.css";</style>',
+    '<link rel="stylesheet" href="https://evil.example/a.css">',
+    '<script src="https://evil.example/a.js"></script>',
+    '<a href="file:///etc/passwd">leak</a>',
+    '<a href="javascript:alert(1)">xss</a>',
+  ]) {
+    assert.throws(() => validateInlineHtml(badPayload), /forbidden|Disallowed|inline/i);
+  }
+
+  // End-to-end ACP verification through Dispatcher
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const { send, next } = await spawnClient(t, { harness: 'codex', dispatcherUrl: disp.dispatcherUrl });
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  // External image URL in html_preview -> blocked as failed tool_call_update
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-bad-external' }] });
+  const badExtUpdates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) break;
+    badExtUpdates.push(msg.params.update);
+  }
+  const failedExt = badExtUpdates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_html_bad');
+  assert.equal(failedExt.status, 'failed');
+  assert.match(failedExt.content[0].content.text, /External URLs are forbidden/);
+
+  // Local path in html_render -> blocked as failed tool_call_update
+  send(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-bad-local' }] });
+  const badLocalUpdates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 3) break;
+    badLocalUpdates.push(msg.params.update);
+  }
+  const failedLocal = badLocalUpdates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_html_local');
+  assert.equal(failedLocal.status, 'failed');
+  assert.match(failedLocal.content[0].content.text, /Local file paths are forbidden/);
+
+  // Valid inline HTML with data: image -> succeeds
+  send(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-good-inline' }] });
+  const goodUpdates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 4) break;
+    goodUpdates.push(msg.params.update);
+  }
+  const okHtml = goodUpdates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_html_ok');
+  assert.equal(okHtml.status, 'completed');
+});
+
+test('prompt sanitization strips T3 host-tool instructions uniformly on non-Pi harnesses', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const { send, next } = await spawnClient(t, { harness: 'claude', dispatcherUrl: disp.dispatcherUrl });
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  const mode = '## T3 Code interaction mode: Plan\n\nMake no edits. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.';
+  const wrapped = '<t3_code_instructions>\n' + mode + '\n\n## T3 Code browser\n\nhost tools\n\n## T3 Code orchestration\n\nACP fallback: if the T3 tools are absent\n</t3_code_instructions>\n\n<user_request>\nRefactor module\n</user_request>';
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: wrapped }] });
+  const updates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) break;
+    updates.push(msg.params.update);
+  }
+  const text = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
+  assert.equal(text, `[claude:claude-sonnet-4-5] ${mode}\n\nRefactor module`);
+});

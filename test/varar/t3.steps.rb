@@ -22,9 +22,10 @@ module T3BridgeSteps
       sentences: [
         "`agent-plane-t3` exposes ACP provider instances for `claude`, `codex`, and `agy` alongside `pi`, streaming uniform structured events from Agent Plane's harness adapters into T3 Code."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Only lib/pi.mjs exists today; needs claude, codex, and agy adapters."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "test/multi_harness.test.mjs"],
+      note: "Implemented --harness pi|claude|codex|agy, --provider/--provider-all, and Dispatcher GUI SSE/NDJSON event streaming."
     ),
     Rule.new(
       id: "T3-BUNDLE-DISTRIBUTION",
@@ -52,9 +53,10 @@ module T3BridgeSteps
       sentences: [
         "Each ACP provider advertises the live intersection of models returned by Agent Plane's Dispatcher for the thread's project, template model set, inference policy, and `allowed_harnesses` (supporting model and thinking-level switching without redeploying T3 Code)."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Currently advertises a single static models.pi entry from client.json."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "test/multi_harness.test.mjs"],
+      note: "Queries GET /v1/models?harness=<h> (with offline static fallback) and supports model and thinking_level switching."
     ),
     Rule.new(
       id: "T3-UPFRONT-MODEL-VALIDATION",
@@ -62,9 +64,10 @@ module T3BridgeSteps
       sentences: [
         "Invalid `(harness, model, thinking_level)` selections are rejected before launching or corrupting a T3 thread."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Needs up-front validation against Dispatcher model catalog."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "test/multi_harness.test.mjs"],
+      note: "Validates (harness, model, thinking_level) via POST /v1/models/validate before session creation or switching."
     ),
     Rule.new(
       id: "T3-PROMPT-SANITIZATION",
@@ -74,8 +77,8 @@ module T3BridgeSteps
       ],
       status: :implemented,
       tags: [:every_harness],
-      files: ["lib/pi.mjs", "test/acp.test.mjs"],
-      note: "Implemented for Pi in PR #1; needs to apply uniformly across claude, codex, and agy."
+      files: ["bin/ap-t3.mjs", "lib/pi.mjs", "lib/dispatcher.mjs", "test/acp.test.mjs", "test/multi_harness.test.mjs"],
+      note: "Applies hostedPrompt sanitization uniformly across pi, claude, codex, and agy."
     ),
     Rule.new(
       id: "T3-HTML-PREVIEW-AND-RENDER",
@@ -83,9 +86,10 @@ module T3BridgeSteps
       sentences: [
         "`html_preview` and `html_render` validate that HTML is inline-only, rejecting local file paths and external `https://` image URLs (allowing only `data:` images to prevent data exfiltration) and rendering identically across `pi`, `claude`, `codex`, and `agy`."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Needs inline HTML bridge with data:-only image policy."
+      files: ["lib/html_sanitize.mjs", "lib/dispatcher.mjs", "lib/pi.mjs", "test/multi_harness.test.mjs"],
+      note: "Enforces inline-only HTML and data:-only image policy across all 4 harnesses."
     ),
     Rule.new(
       id: "T3-SAFE-UI-TOOLS",
@@ -105,7 +109,8 @@ module T3BridgeSteps
       ],
       status: :todo,
       tags: [:every_harness],
-      note: "README explicitly notes attachments, background titles, and usage sync are not yet implemented."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/html_sanitize.mjs", "test/multi_harness.test.mjs"],
+      note: "Image attachments (data: URIs), session_info_update streaming, and GET /v1/sessions/:id/usage are wired; T3 usage graph sync and background title generation remain todo."
     ),
     Rule.new(
       id: "T3-IN-PLACE-HANDOFF",

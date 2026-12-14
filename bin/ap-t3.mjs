@@ -1,42 +1,255 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import {
+  createSession,
+  deleteSession,
+  discoverModels,
+  promptDispatcher,
+  readOperatorPrivateKey,
+  readOperatorToken,
+  validateModelSelection,
+} from '../lib/dispatcher.mjs';
+import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
-const { values: { ap, home, provider } } = parseArgs({
-  options: { ap: { type: 'string' }, home: { type: 'string' }, provider: { type: 'boolean' } },
+const HARNESSES = {
+  pi: { key: 'ap_pi', displayName: 'Agent Plane Pi', title: 'Agent Plane (Pi)' },
+  claude: { key: 'ap_claude', displayName: 'Agent Plane Claude', title: 'Agent Plane (Claude)' },
+  codex: { key: 'ap_codex', displayName: 'Agent Plane Codex', title: 'Agent Plane (Codex)' },
+  agy: { key: 'ap_agy', displayName: 'Agent Plane agy', title: 'Agent Plane (agy)' },
+};
+
+const { values: parsed } = parseArgs({
+  options: {
+    ap: { type: 'string' },
+    home: { type: 'string' },
+    harness: { type: 'string', default: 'pi' },
+    provider: { type: 'boolean' },
+    'provider-all': { type: 'boolean' },
+  },
 });
-if (!isAbsolute(ap ?? '') || !isAbsolute(home ?? '')) {
-  console.error('Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client [--provider]');
+
+const { ap, home, harness, provider } = parsed;
+const providerAll = parsed['provider-all'];
+
+if (!isAbsolute(ap ?? '') || !isAbsolute(home ?? '') || !Object.hasOwn(HARNESSES, harness)) {
+  console.error(
+    'Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client [--harness pi|claude|codex|agy] [--provider | --provider-all]',
+  );
   process.exit(2);
 }
-if (provider) {
-  const commandArgs = [fileURLToPath(import.meta.url), '--ap', ap, '--home', home];
+
+function staticModelsFor(modelsObj, targetHarness) {
+  const entry = modelsObj?.[targetHarness];
+  if (typeof entry === 'string') {
+    if (!/^[!-~]{1,200}$/.test(entry)) return { models: [], defaultModelId: undefined };
+    return {
+      models: [{ modelId: entry, name: entry, thinkingLevels: [], defaultThinkingLevel: undefined }],
+      defaultModelId: entry,
+    };
+  }
+  if (Array.isArray(entry)) {
+    const models = [];
+    for (const item of entry) {
+      if (typeof item === 'string' && /^[!-~]{1,200}$/.test(item)) {
+        models.push({ modelId: item, name: item, thinkingLevels: [], defaultThinkingLevel: undefined });
+      } else if (item && typeof item === 'object') {
+        const modelId = item.id ?? item.model_id ?? item.modelId;
+        if (typeof modelId === 'string' && /^[!-~]{1,200}$/.test(modelId)) {
+          const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : modelId;
+          const rawLevels = item.thinking_levels ?? item.thinkingLevels ?? [];
+          const thinkingLevels = Array.isArray(rawLevels) ? rawLevels.filter(l => typeof l === 'string' && l.trim()) : [];
+          const rawDefault = item.default_thinking_level ?? item.defaultThinkingLevel;
+          const defaultThinkingLevel = thinkingLevels.includes(rawDefault) ? rawDefault : thinkingLevels[0];
+          models.push({ modelId, name, thinkingLevels, defaultThinkingLevel });
+        }
+      }
+    }
+    return { models, defaultModelId: models[0]?.modelId };
+  }
+  return { models: [], defaultModelId: undefined };
+}
+
+function readClientJsonSafe(clientHome) {
+  const path = join(clientHome, 'client.json');
+  if (!existsSync(path)) return {};
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+async function resolveCatalogFor(clientData, token, targetHarness) {
+  const fallback = staticModelsFor(clientData.models, targetHarness);
+  if (typeof clientData.dispatcher_url === 'string' && clientData.dispatcher_url.trim()) {
+    try {
+      const live = await discoverModels(
+        { dispatcherUrl: clientData.dispatcher_url.trim(), token },
+        targetHarness,
+        { repository: clientData.repository, project: clientData.project, template: clientData.template },
+      );
+      if (live.models.length > 0) return live;
+    } catch {
+      // Fall back cleanly to static client.json models when Dispatcher is unreachable.
+    }
+  }
+  return fallback;
+}
+
+async function buildProviderEntry(targetHarness, clientData, token) {
+  const meta = HARNESSES[targetHarness];
+  const commandArgs = [fileURLToPath(import.meta.url), '--ap', ap, '--home', home, '--harness', targetHarness];
   const config = { source: 'local', enabled: true, commandPath: process.execPath, commandArgs };
-  const ap_pi = { driver: 'acpRegistry', displayName: 'Agent Plane Pi', enabled: true, config };
-  writeFileSync(1, JSON.stringify({ providerInstances: { ap_pi } }, null, 2) + '\n');
+  const entry = { driver: 'acpRegistry', displayName: meta.displayName, enabled: true, config };
+  const discovered = await resolveCatalogFor(clientData, token, targetHarness);
+  if (discovered.models.length > 0) {
+    entry.models = {
+      currentModelId: discovered.defaultModelId,
+      availableModels: discovered.models.map(m => ({
+        modelId: m.modelId,
+        name: m.name,
+        ...(m.thinkingLevels.length > 0 ? { thinkingLevels: m.thinkingLevels } : {}),
+      })),
+    };
+  }
+  return [meta.key, entry];
+}
+
+if (provider || providerAll) {
+  const clientData = readClientJsonSafe(home);
+  const token = readOperatorToken(home);
+  const targets = providerAll ? Object.keys(HARNESSES) : [harness];
+  const providerInstances = {};
+  for (const targetHarness of targets) {
+    const [key, entry] = await buildProviderEntry(targetHarness, clientData, token);
+    providerInstances[key] = entry;
+  }
+  writeFileSync(1, JSON.stringify({ providerInstances }, null, 2) + '\n');
   process.exit(0);
 }
-const { repository, models, preview_origin: previewOrigin } = JSON.parse(readFileSync(join(home, 'client.json'), 'utf8'));
-const model = models?.pi;
-if (typeof model !== 'string' || !/^[!-~]{1,200}$/.test(model) || typeof repository !== 'string') {
-  throw new Error('Configure a repository and a hosted Pi model in client.json');
+
+const clientData = JSON.parse(readFileSync(join(home, 'client.json'), 'utf8'));
+const {
+  repository,
+  models,
+  preview_origin: previewOrigin,
+  dispatcher_url: dispatcherUrl,
+  broker_id: brokerId,
+  compartment,
+  policy_revision: policyRevision,
+  project,
+  template,
+} = clientData;
+
+const token = readOperatorToken(home);
+const operatorKey = readOperatorPrivateKey(home);
+const hasDispatcher = typeof dispatcherUrl === 'string' && dispatcherUrl.trim().length > 0;
+const dispatcherConfig = hasDispatcher
+  ? {
+    dispatcherUrl: dispatcherUrl.trim(),
+    token,
+    operatorKey,
+    brokerId,
+    compartment,
+    policyRevision,
+    project,
+    repository,
+  }
+  : null;
+const harnessMeta = HARNESSES[harness];
+
+if (typeof repository !== 'string' || !repository.trim()) {
+  throw new Error(`Configure a repository and a hosted ${harness} model in client.json`);
 }
-const config = { ap, home, model, previewOrigin };
-const configOptions = [{
-  id: 'model', name: 'Model', category: 'model', type: 'select',
-  currentValue: model, options: [{ value: model, name: model }],
-}];
-const setup = { configOptions, models: { currentModelId: model, availableModels: [{ modelId: model, name: model }] } };
+
+let catalog = staticModelsFor(models, harness);
+if (!hasDispatcher && catalog.models.length === 0) {
+  throw new Error(`Configure a repository and a hosted ${harness} model in client.json`);
+}
+
 const sessions = new Map();
 const disconnect = new AbortController();
 let initialized = false;
 let interactive = false;
+
+async function refreshCatalog() {
+  if (!dispatcherConfig) return catalog;
+  try {
+    const live = await discoverModels(dispatcherConfig, harness, { repository, project, template });
+    if (live.models.length > 0) {
+      catalog = live;
+    }
+  } catch {
+    // Keep last known catalog or static fallback when Dispatcher is unreachable.
+  }
+  return catalog;
+}
+
+function buildSetup(currentCatalog, currentModelId, currentThinkingLevel) {
+  const selected = currentCatalog.models.find(m => m.modelId === currentModelId) ?? currentCatalog.models[0];
+  if (!selected) {
+    throw new ProtocolError(`No models available for harness ${harness}`, -32000);
+  }
+  const configOptions = [{
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: selected.modelId,
+    options: currentCatalog.models.map(m => ({ value: m.modelId, name: m.name })),
+  }];
+  let effectiveThinking = currentThinkingLevel;
+  if (selected.thinkingLevels.length > 0) {
+    if (!effectiveThinking || !selected.thinkingLevels.includes(effectiveThinking)) {
+      effectiveThinking = selected.defaultThinkingLevel ?? selected.thinkingLevels[0];
+    }
+    configOptions.push({
+      id: 'thinking_level',
+      name: 'Thinking Level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: effectiveThinking,
+      options: selected.thinkingLevels.map(level => ({ value: level, name: level })),
+    });
+  }
+  return {
+    configOptions,
+    models: {
+      currentModelId: selected.modelId,
+      availableModels: currentCatalog.models.map(m => ({ modelId: m.modelId, name: m.name })),
+    },
+  };
+}
+
+async function validateSelection(modelId, thinkingLevel) {
+  if (typeof modelId !== 'string' || !modelId.trim()) {
+    throw new ProtocolError('Model is required', -32602);
+  }
+  if (dispatcherConfig) {
+    await validateModelSelection(dispatcherConfig, {
+      harness,
+      model: modelId,
+      thinkingLevel,
+      repository,
+      project,
+    });
+    return;
+  }
+  const found = catalog.models.find(m => m.modelId === modelId);
+  if (!found) throw new ProtocolError('Model is fixed by the appliance');
+  if (thinkingLevel !== undefined && thinkingLevel !== null && thinkingLevel !== '') {
+    if (found.thinkingLevels.length === 0 || !found.thinkingLevels.includes(thinkingLevel)) {
+      throw new ProtocolError(`Unsupported thinking level '${thinkingLevel}' for model '${modelId}'`);
+    }
+  }
+}
 
 function run(...args) {
   return execFileSync(ap, ['--home', home, ...args], {
@@ -84,6 +297,47 @@ function hostedPrompt(blocks) {
   return parts.join('\n');
 }
 
+function extractPromptAndAttachments(blocks, allowAttachments) {
+  if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
+  const textBlocks = [];
+  const attachments = [];
+
+  for (const part of blocks) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      textBlocks.push(part);
+      continue;
+    }
+    if (allowAttachments && part?.type === 'image') {
+      let dataUri;
+      if (typeof part.uri === 'string') {
+        dataUri = part.uri;
+      } else if (typeof part.url === 'string') {
+        dataUri = part.url;
+      } else if (typeof part.data === 'string' && typeof part.mimeType === 'string') {
+        dataUri = `data:${part.mimeType};base64,${part.data}`;
+      } else {
+        throw new ProtocolError('Image attachment must provide a base64 data:image/* URI');
+      }
+      const validated = validateImageDataUri(dataUri);
+      attachments.push({
+        dataUri: validated.dataUri,
+        mediaType: validated.mediaType,
+        filename: typeof part.filename === 'string' ? part.filename : undefined,
+      });
+      continue;
+    }
+    throw new ProtocolError(
+      allowAttachments
+        ? 'Only text prompts and base64 data:image/* attachments are supported'
+        : 'Only text prompts are supported',
+    );
+  }
+
+  const message = textBlocks.length > 0 ? hostedPrompt(textBlocks) : '';
+  if (!message.trim() && attachments.length === 0) throw new ProtocolError('Empty prompt');
+  return { message, attachments };
+}
+
 async function invoke(method, params) {
   if (method === 'initialize') {
     if (initialized || !Number.isSafeInteger(params.protocolVersion) || params.protocolVersion < 1) {
@@ -91,39 +345,121 @@ async function invoke(method, params) {
     }
     initialized = true;
     interactive = params.clientInfo?.name === 't3-code';
+    await refreshCatalog();
     return {
       protocolVersion: 1,
-      agentInfo: { name: 'agent-plane-t3', title: 'Agent Plane (Pi)', version: '0.1.0' },
-      agentCapabilities: { sessionCapabilities: { resume: {}, close: {}, delete: {} } },
+      agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
+      agentCapabilities: {
+        promptCapabilities: { image: hasDispatcher },
+        sessionCapabilities: { resume: {}, close: {}, delete: {} },
+      },
       authMethods: [],
     };
   }
   if (!initialized) throw new ProtocolError('Initialize first', -32600);
   if (method === 'session/new') {
-    const intent = JSON.parse(run('new', '--github', repository, '--harness', 'pi', '--interface', 'rpc', '--defer'));
+    await refreshCatalog();
+    const requestedModel = params.modelId ?? params.model ?? catalog.defaultModelId;
+    const selectedEntry = catalog.models.find(m => m.modelId === requestedModel);
+    const requestedThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
+    await validateSelection(requestedModel, requestedThinking);
+
+    if (dispatcherConfig) {
+      const created = await createSession(dispatcherConfig, {
+        repository,
+        harness,
+        model: requestedModel,
+        thinkingLevel: requestedThinking,
+        template,
+      });
+      validateId(created.session_id);
+      if (sessions.has(created.session_id)) {
+        throw new ProtocolError('Unexpected duplicate session', -32000);
+      }
+      sessions.set(created.session_id, {
+        mode: 'dispatcher',
+        harnessId: created.harness_id,
+        modelId: requestedModel,
+        thinkingLevel: requestedThinking,
+        cursor: { lastSequence: 0 },
+      });
+      return { ...buildSetup(catalog, requestedModel, requestedThinking), sessionId: created.session_id };
+    }
+
+    const intent = JSON.parse(run('new', '--github', repository, '--harness', harness, '--interface', 'rpc', '--defer'));
     validateId(intent.session_id);
-    if (intent.harness !== 'pi' || intent.interface !== 'rpc' || intent.model_id !== model || sessions.has(intent.session_id)) {
+    if (intent.harness !== harness || intent.interface !== 'rpc' || intent.model_id !== requestedModel || sessions.has(intent.session_id)) {
       throw new ProtocolError('Unexpected deferred session', -32000);
     }
-    sessions.set(intent.session_id, {});
-    return { ...setup, sessionId: intent.session_id };
+    sessions.set(intent.session_id, {
+      mode: 'ap',
+      modelId: requestedModel,
+      thinkingLevel: requestedThinking,
+    });
+    return { ...buildSetup(catalog, requestedModel, requestedThinking), sessionId: intent.session_id };
   }
   if (!method.startsWith('session/')) throw new ProtocolError('Method not found', -32601);
   const { sessionId } = params;
   validateId(sessionId);
   if (method === 'session/resume') {
-    if (!sessions.has(sessionId)) sessions.set(sessionId, {});
-    return setup;
+    await refreshCatalog();
+    if (!sessions.has(sessionId)) {
+      const defaultEntry = catalog.models.find(m => m.modelId === catalog.defaultModelId) ?? catalog.models[0];
+      sessions.set(sessionId, {
+        mode: dispatcherConfig ? 'dispatcher' : 'ap',
+        modelId: defaultEntry?.modelId,
+        thinkingLevel: defaultEntry?.defaultThinkingLevel,
+        cursor: { lastSequence: 0 },
+      });
+    }
+    const existing = sessions.get(sessionId);
+    return buildSetup(catalog, existing.modelId, existing.thinkingLevel);
   }
   const session = sessions.get(sessionId);
   if (!session) throw new ProtocolError('Open the session first');
   switch (method) {
-    case 'session/set_model':
-      if (params.modelId !== model) throw new ProtocolError('Model is fixed by the appliance');
+    case 'session/set_model': {
+      await refreshCatalog();
+      const nextModel = params.modelId;
+      const entry = catalog.models.find(m => m.modelId === nextModel);
+      let nextThinking = session.thinkingLevel;
+      if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
+        nextThinking = entry.defaultThinkingLevel ?? entry.thinkingLevels[0];
+      } else if (entry && entry.thinkingLevels.length === 0) {
+        nextThinking = undefined;
+      }
+      await validateSelection(nextModel, nextThinking);
+      session.modelId = nextModel;
+      session.thinkingLevel = nextThinking;
       return {};
-    case 'session/set_config_option':
-      if (params.configId !== 'model' || params.value !== model) throw new ProtocolError('Unsupported option');
-      return { configOptions };
+    }
+    case 'session/set_config_option': {
+      await refreshCatalog();
+      if (params.configId === 'model') {
+        const nextModel = params.value;
+        const entry = catalog.models.find(m => m.modelId === nextModel);
+        let nextThinking = session.thinkingLevel;
+        if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
+          nextThinking = entry.defaultThinkingLevel ?? entry.thinkingLevels[0];
+        } else if (entry && entry.thinkingLevels.length === 0) {
+          nextThinking = undefined;
+        }
+        await validateSelection(nextModel, nextThinking);
+        session.modelId = nextModel;
+        session.thinkingLevel = nextThinking;
+        return { configOptions: buildSetup(catalog, session.modelId, session.thinkingLevel).configOptions };
+      }
+      if (params.configId === 'thinking_level') {
+        const nextThinking = params.value;
+        if (typeof nextThinking !== 'string' || !nextThinking.trim()) {
+          throw new ProtocolError('Unsupported option');
+        }
+        await validateSelection(session.modelId, nextThinking);
+        session.thinkingLevel = nextThinking;
+        return { configOptions: buildSetup(catalog, session.modelId, session.thinkingLevel).configOptions };
+      }
+      throw new ProtocolError('Unsupported option');
+    }
     case 'session/cancel':
       session.active?.cancel.abort();
       return {};
@@ -136,27 +472,47 @@ async function invoke(method, params) {
       return {};
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
-      run('discard', sessionId);
+      if (session.mode === 'dispatcher') {
+        await deleteSession(dispatcherConfig, sessionId, { harnessId: session.harnessId, repository });
+      } else {
+        run('discard', sessionId);
+      }
       sessions.delete(sessionId);
       return {};
     case 'session/prompt': {
-      if (!interactive) throw new ProtocolError('Only interactive T3 threads may prompt hosted Pi');
+      if (!interactive) throw new ProtocolError(`Only interactive T3 threads may prompt hosted ${harnessMeta.displayName}`);
       if (session.active) throw new ProtocolError('Prompt already in progress');
       const blocks = params.prompt;
       if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
       const command = previewCommand(blocks);
-      if (!blocks.every(part => part?.type === 'text' && typeof part.text === 'string')) {
-        throw new ProtocolError('Only text prompts are supported');
-      }
+      let result;
       const cancel = new AbortController();
       const update = event => send({ method: 'session/update', params: { sessionId, update: event } });
-      let result;
       if (command) {
-        result = runPreview(config, sessionId, command, update, cancel.signal, disconnect.signal);
+        if (!blocks.every(part => part?.type === 'text' && typeof part.text === 'string')) {
+          throw new ProtocolError('Only text prompts are supported');
+        }
+        result = runPreview({ ap, home, previewOrigin }, sessionId, command, update, cancel.signal, disconnect.signal);
+      } else if (session.mode === 'dispatcher') {
+        const { message, attachments } = extractPromptAndAttachments(blocks, true);
+        result = promptDispatcher(
+          dispatcherConfig,
+          sessionId,
+          {
+            message,
+            harness,
+            model: session.modelId,
+            thinkingLevel: session.thinkingLevel,
+            attachments,
+            cursor: session.cursor,
+          },
+          update,
+          cancel.signal,
+          disconnect.signal,
+        );
       } else {
-        const message = hostedPrompt(blocks);
-        if (!message.trim()) throw new ProtocolError('Empty prompt');
-        result = prompt(config, sessionId, message, update, cancel.signal, disconnect.signal);
+        const { message } = extractPromptAndAttachments(blocks, false);
+        result = prompt({ ap, home, model: session.modelId, previewOrigin }, sessionId, message, update, cancel.signal, disconnect.signal);
       }
       session.active = { cancel, result };
       try {
