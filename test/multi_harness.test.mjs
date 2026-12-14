@@ -63,6 +63,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
   const dir = mkdtempSync(join(tmpdir(), 'ap-disp-'));
   const requests = [];
   const activeStreams = new Map();
+  const sessionHarnesses = new Map();
   let sessionCounter = 0;
   let invocationCounter = 0;
   let attachmentCounter = 0;
@@ -117,6 +118,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
     if (req.method === 'POST' && parsed.pathname === '/v1/sessions') {
       sessionCounter += 1;
       const sessionId = sessionCounter.toString(16).padStart(32, '0');
+      sessionHarnesses.set(sessionId, body.harness);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         session_id: sessionId,
@@ -150,10 +152,13 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
     }
 
     // POST /v1/sessions/:id/invocations
-    if (req.method === 'POST' && /^\/v1\/sessions\/[0-9a-f]{32}\/invocations$/.test(parsed.pathname)) {
+    const invokeMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations$/.exec(parsed.pathname);
+    if (req.method === 'POST' && invokeMatch) {
       invocationCounter += 1;
       const invocationId = `inv_${invocationCounter}`;
-      activeStreams.set(invocationId, { prompt: body.prompt, harness: body.harness, model: body.model, attachments: body.attachments ?? [], res: null });
+      const sessionHarness = sessionHarnesses.get(invokeMatch[1]);
+      const attachmentIds = (body.attachments ?? []).map(a => (typeof a === 'string' ? a : a.attachment_id ?? a.sha256));
+      activeStreams.set(invocationId, { prompt: body.prompt, harness: sessionHarness, model: body.model, attachments: attachmentIds, res: null });
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ invocation_id: invocationId }));
       return;
@@ -545,8 +550,8 @@ test('image attachments forward base64 data:image/* URIs and reject external URL
   const fullText = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
   assert.match(fullText, /attachments=att_1/);
   const attReq = disp.requests.find(r => r.path.endsWith('/attachments'));
-  assert.equal(attReq.body.media_type, 'image/png');
   assert.equal(attReq.body.data_uri, PNG_DATA_URI);
+  assert.equal(attReq.body.media_type, undefined);
 });
 
 test('html_preview and html_render enforce inline-only HTML and reject external/local image URLs', { timeout: 10000 }, async t => {

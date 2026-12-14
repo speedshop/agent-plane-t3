@@ -9,6 +9,7 @@ import {
   deleteSession,
   discoverModels,
   promptDispatcher,
+  readOperatorPrivateKey,
   readOperatorToken,
   validateModelSelection,
 } from '../lib/dispatcher.mjs';
@@ -92,7 +93,7 @@ async function resolveCatalogFor(clientData, token, targetHarness) {
       const live = await discoverModels(
         { dispatcherUrl: clientData.dispatcher_url.trim(), token },
         targetHarness,
-        { project: clientData.project, template: clientData.template },
+        { repository: clientData.repository, project: clientData.project, template: clientData.template },
       );
       if (live.models.length > 0) return live;
     } catch {
@@ -140,13 +141,28 @@ const {
   models,
   preview_origin: previewOrigin,
   dispatcher_url: dispatcherUrl,
+  broker_id: brokerId,
+  compartment,
+  policy_revision: policyRevision,
   project,
   template,
 } = clientData;
 
 const token = readOperatorToken(home);
+const operatorKey = readOperatorPrivateKey(home);
 const hasDispatcher = typeof dispatcherUrl === 'string' && dispatcherUrl.trim().length > 0;
-const dispatcherConfig = hasDispatcher ? { dispatcherUrl: dispatcherUrl.trim(), token } : null;
+const dispatcherConfig = hasDispatcher
+  ? {
+    dispatcherUrl: dispatcherUrl.trim(),
+    token,
+    operatorKey,
+    brokerId,
+    compartment,
+    policyRevision,
+    project,
+    repository,
+  }
+  : null;
 const harnessMeta = HARNESSES[harness];
 
 if (typeof repository !== 'string' || !repository.trim()) {
@@ -166,7 +182,7 @@ let interactive = false;
 async function refreshCatalog() {
   if (!dispatcherConfig) return catalog;
   try {
-    const live = await discoverModels(dispatcherConfig, harness, { project, template });
+    const live = await discoverModels(dispatcherConfig, harness, { repository, project, template });
     if (live.models.length > 0) {
       catalog = live;
     }
@@ -354,6 +370,7 @@ async function invoke(method, params) {
         harness,
         model: requestedModel,
         thinkingLevel: requestedThinking,
+        template,
       });
       validateId(created.session_id);
       if (sessions.has(created.session_id)) {
@@ -361,8 +378,10 @@ async function invoke(method, params) {
       }
       sessions.set(created.session_id, {
         mode: 'dispatcher',
+        harnessId: created.harness_id,
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
+        cursor: { lastSequence: 0 },
       });
       return { ...buildSetup(catalog, requestedModel, requestedThinking), sessionId: created.session_id };
     }
@@ -390,6 +409,7 @@ async function invoke(method, params) {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
         modelId: defaultEntry?.modelId,
         thinkingLevel: defaultEntry?.defaultThinkingLevel,
+        cursor: { lastSequence: 0 },
       });
     }
     const existing = sessions.get(sessionId);
@@ -453,7 +473,7 @@ async function invoke(method, params) {
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
       if (session.mode === 'dispatcher') {
-        await deleteSession(dispatcherConfig, sessionId);
+        await deleteSession(dispatcherConfig, sessionId, { harnessId: session.harnessId, repository });
       } else {
         run('discard', sessionId);
       }
@@ -484,6 +504,7 @@ async function invoke(method, params) {
             model: session.modelId,
             thinkingLevel: session.thinkingLevel,
             attachments,
+            cursor: session.cursor,
           },
           update,
           cancel.signal,
