@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { describe, test } from 'node:test';
+import { deriveThreadTitle, presentBackendError } from '../lib/errors.mjs';
+import { ALLOWED_T3_TOOLS, T3McpProxy, T3McpProxyError } from '../lib/t3_mcp_proxy.mjs';
+
+const PNG_DATA_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+describe('T3McpProxy', () => {
+  test('extracts config from HTTP mcpServers, stdio-bridge mcpServers, and env fallback', () => {
+    const httpProxy = T3McpProxy.fromAcpParams({
+      mcpServers: [{
+        name: 't3-code',
+        type: 'http',
+        url: 'http://127.0.0.1:4100/mcp',
+        headers: [{ name: 'Authorization', value: 'Bearer tok-http' }],
+      }],
+    }, {});
+    assert.ok(httpProxy);
+    assert.equal(httpProxy.endpoint, 'http://127.0.0.1:4100/mcp');
+
+    const stdioProxy = T3McpProxy.fromAcpParams({
+      mcpServers: [{
+        name: 't3_code',
+        type: 'stdio',
+        env: [
+          { name: 'T3_ACP_MCP_ENDPOINT', value: 'http://127.0.0.1:4101/mcp' },
+          { name: 'T3_ACP_MCP_AUTHORIZATION', value: 'Bearer tok-stdio' },
+        ],
+      }],
+    }, {});
+    assert.ok(stdioProxy);
+    assert.equal(stdioProxy.endpoint, 'http://127.0.0.1:4101/mcp');
+
+    const envProxy = T3McpProxy.fromAcpParams({}, {
+      T3_ACP_MCP_ENDPOINT: 'http://127.0.0.1:4102/mcp',
+      T3_ACP_MCP_AUTHORIZATION: 'Bearer tok-env',
+    });
+    assert.ok(envProxy);
+    assert.equal(envProxy.endpoint, 'http://127.0.0.1:4102/mcp');
+
+    assert.equal(T3McpProxy.fromAcpParams({}, {}), null);
+  });
+
+  test('enforces strict tool allowlist, strips cross-thread keys, and restricts t3_queue to list/read', () => {
+    const proxy = new T3McpProxy({ endpoint: 'http://127.0.0.1:1/mcp', authorization: 'Bearer tok' });
+
+    for (const tool of [
+      'link_pull_request',
+      'unlink_pull_request',
+      'list_thread_pull_requests',
+      'send_to_user',
+      't3_thread_organize',
+      't3_thread_update',
+      't3_queue',
+      'html_preview',
+      'html_render',
+    ]) {
+      assert.ok(ALLOWED_T3_TOOLS.has(tool), `expected ${tool} in allowlist`);
+    }
+
+    const cleaned = proxy.sanitizeArguments('send_to_user', {
+      message: 'hello',
+      threadId: 'evil-thread',
+      thread_id: 'evil-thread-2',
+      environmentId: 'evil-env',
+      environment_id: 'evil-env-2',
+    });
+    assert.deepEqual(cleaned, { message: 'hello' });
+
+    assert.deepEqual(proxy.sanitizeArguments('t3_queue', { action: 'list' }), { action: 'list' });
+    assert.deepEqual(proxy.sanitizeArguments('t3_queue', { action: 'read' }), { action: 'read' });
+    assert.throws(() => proxy.sanitizeArguments('t3_queue', { action: 'enqueue' }), T3McpProxyError);
+    assert.throws(() => proxy.sanitizeArguments('t3_queue', { action: 'clear' }), T3McpProxyError);
+    assert.throws(() => proxy.sanitizeArguments('t3_thread_create', {}), T3McpProxyError);
+
+    assert.deepEqual(
+      proxy.sanitizeArguments('html_render', { html: `<img src="${PNG_DATA_URI}">`, title: 'ok' }),
+      { html: `<img src="${PNG_DATA_URI}">`, title: 'ok' },
+    );
+    assert.throws(() => proxy.sanitizeArguments('html_preview', { html: '<img src="https://evil.test/x.png">' }));
+    assert.throws(() => proxy.sanitizeArguments('html_render', { path: '/etc/passwd' }));
+  });
+
+  test('parses SSE MCP responses and forwards Mcp-Session-Id', async () => {
+    const seenSessionIds = [];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        seenSessionIds.push(req.headers['mcp-session-id'] ?? null);
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'sess-sse-1' });
+          res.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } })}\n\n`);
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { ok: true } })}\n\n`);
+      });
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    try {
+      const { port } = server.address();
+      const proxy = new T3McpProxy({ endpoint: `http://127.0.0.1:${port}/mcp`, authorization: 'Bearer tok' });
+      const res = await proxy.call('list_thread_pull_requests', {});
+      assert.deepEqual(res, { ok: true });
+      assert.deepEqual(seenSessionIds, [null, 'sess-sse-1', 'sess-sse-1']);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise(r => server.close(r));
+    }
+  });
+});
+
+describe('presentBackendError and deriveThreadTitle', () => {
+  test('maps raw backend error codes and strips internal UUIDs / Ruby exception names', () => {
+    assert.match(
+      presentBackendError('repository_not_allowed', { repository: 'org/secret' }),
+      /Repository 'org\/secret' is not authorized/i,
+    );
+    assert.equal(presentBackendError('BrokerClient::Unconfirmed').includes('BrokerClient'), false);
+    assert.match(presentBackendError('BrokerClient::Unconfirmed'), /broker/i);
+    assert.equal(
+      presentBackendError('Failed to open provider-session:provider-instance:ap_claude:thread:1234:5678').includes('provider-session:'),
+      false,
+    );
+  });
+
+  test('derives concise thread titles without boilerplate', () => {
+    const wrapped = '## T3 Code interaction mode: Default\n\nTreat this mode as active until T3 Code supplies a different interaction-mode instruction.\n\nPlease fix the race condition in session resume.';
+    assert.equal(deriveThreadTitle(wrapped), 'Fix the race condition in session resume');
+    assert.equal(deriveThreadTitle('[Attached image]'), null);
+  });
+});

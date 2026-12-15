@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
@@ -14,10 +14,12 @@ import {
   readOperatorToken,
   validateModelSelection,
 } from '../lib/dispatcher.mjs';
+import { deriveThreadTitle } from '../lib/errors.mjs';
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { installProviderSettings, parseGitRemoteFromCwd, syncProjects } from '../lib/sync.mjs';
+import { T3McpProxy } from '../lib/t3_mcp_proxy.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
 const HARNESSES = {
@@ -300,11 +302,14 @@ async function refreshCatalog(target = defaultTarget) {
   if (!dispatcherConfig) return catalog;
   try {
     const live = await discoverModels(dispatcherConfig, harness, target);
-    if (live.models.length > 0) {
-      if (target === defaultTarget) catalog = live;
-      return live;
+    if (target === defaultTarget && live.models.length > 0) {
+      catalog = live;
     }
-  } catch {
+    return live;
+  } catch (err) {
+    if (err instanceof ProtocolError && (err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 422)) {
+      throw err;
+    }
     // Keep last known catalog or static fallback when Dispatcher is unreachable.
   }
   return catalog;
@@ -416,6 +421,22 @@ function hostedPrompt(blocks) {
   return parts.join('\n');
 }
 
+function extractImageFilename(part) {
+  if (typeof part.filename === 'string' && part.filename.trim()) return part.filename.trim();
+  if (typeof part.name === 'string' && part.name.trim()) return part.name.trim();
+  const rawUri = typeof part.uri === 'string' ? part.uri : (typeof part.resource?.uri === 'string' ? part.resource.uri : '');
+  if (rawUri && !rawUri.startsWith('data:')) {
+    try {
+      const parsed = new URL(rawUri);
+      const base = basename(decodeURIComponent(parsed.pathname));
+      if (base && base !== '/' && base !== '.') return base;
+    } catch {
+      // Ignore non-URL uri metadata
+    }
+  }
+  return undefined;
+}
+
 function extractPromptAndAttachments(blocks, allowAttachments) {
   if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
   const textBlocks = [];
@@ -428,12 +449,20 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
     }
     if (allowAttachments && part?.type === 'image') {
       let dataUri;
-      if (typeof part.uri === 'string') {
+      const mimeType = typeof part.mimeType === 'string' ? part.mimeType : part.mime_type;
+      if (typeof part.data === 'string' && part.data.trim()) {
+        const trimmedData = part.data.trim();
+        if (trimmedData.startsWith('data:')) {
+          dataUri = trimmedData;
+        } else if (typeof mimeType === 'string' && mimeType.trim()) {
+          dataUri = `data:${mimeType.trim()};base64,${trimmedData}`;
+        } else {
+          throw new ProtocolError('Image attachment with inline data must provide a mimeType');
+        }
+      } else if (typeof part.uri === 'string') {
         dataUri = part.uri;
       } else if (typeof part.url === 'string') {
         dataUri = part.url;
-      } else if (typeof part.data === 'string' && typeof part.mimeType === 'string') {
-        dataUri = `data:${part.mimeType};base64,${part.data}`;
       } else {
         throw new ProtocolError('Image attachment must provide a base64 data:image/* URI');
       }
@@ -441,7 +470,23 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       attachments.push({
         dataUri: validated.dataUri,
         mediaType: validated.mediaType,
-        filename: typeof part.filename === 'string' ? part.filename : undefined,
+        filename: extractImageFilename(part),
+      });
+      continue;
+    }
+    if (
+      allowAttachments &&
+      part?.type === 'resource' &&
+      typeof part.resource?.blob === 'string' &&
+      typeof part.resource?.mimeType === 'string' &&
+      part.resource.mimeType.startsWith('image/')
+    ) {
+      const dataUri = `data:${part.resource.mimeType.trim()};base64,${part.resource.blob.trim()}`;
+      const validated = validateImageDataUri(dataUri);
+      attachments.push({
+        dataUri: validated.dataUri,
+        mediaType: validated.mediaType,
+        filename: extractImageFilename(part),
       });
       continue;
     }
@@ -501,6 +546,8 @@ async function invoke(method, params) {
         thinkingLevel: requestedThinking,
         target: resolvedTarget,
         cursor: { lastSequence: 0 },
+        t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
+        titleEmitted: false,
       });
       return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId };
     }
@@ -530,6 +577,7 @@ async function invoke(method, params) {
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
       sessions.set(sessionId, {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
+        created: true,
         modelId: defaultEntry?.modelId,
         thinkingLevel: defaultEntry?.defaultThinkingLevel,
         target: {
@@ -540,7 +588,11 @@ async function invoke(method, params) {
           policyRevision: sessionCatalog.policyRevision ?? target.policyRevision,
         },
         cursor: { lastSequence: 0 },
+        t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
+        titleEmitted: false,
       });
+    } else if (!existing.t3McpProxy) {
+      existing.t3McpProxy = T3McpProxy.fromAcpParams(params, process.env);
     }
     const resumed = sessions.get(sessionId);
     return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
@@ -552,6 +604,12 @@ async function invoke(method, params) {
       const target = session.target ?? defaultTarget;
       const sessionCatalog = await refreshCatalog(target);
       const nextModel = params.modelId;
+      if (session.created !== false && nextModel !== session.modelId) {
+        throw new ProtocolError(
+          `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
+          -32602,
+        );
+      }
       const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
       let nextThinking = session.thinkingLevel;
       if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
@@ -569,6 +627,12 @@ async function invoke(method, params) {
       const sessionCatalog = await refreshCatalog(target);
       if (params.configId === 'model') {
         const nextModel = params.value;
+        if (session.created !== false && nextModel !== session.modelId) {
+          throw new ProtocolError(
+            `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
+            -32602,
+          );
+        }
         const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
         let nextThinking = session.thinkingLevel;
         if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
@@ -638,6 +702,7 @@ async function invoke(method, params) {
         const { message, attachments } = extractPromptAndAttachments(blocks, true);
         result = (async () => {
           let effectiveSessionId = sessionId;
+          let createdSession = null;
           if (session.created === false) {
             const target = session.target ?? defaultTarget;
             const created = await createSession(dispatcherConfig, {
@@ -654,10 +719,11 @@ async function invoke(method, params) {
             });
             validateId(created.session_id);
             effectiveSessionId = created.session_id;
+            createdSession = created;
             session.created = true;
             session.harnessId = created.harness_id;
           }
-          return promptDispatcher(
+          const outcome = await promptDispatcher(
             dispatcherConfig,
             effectiveSessionId,
             {
@@ -668,11 +734,28 @@ async function invoke(method, params) {
               attachments,
               cursor: session.cursor,
               target: session.target ?? defaultTarget,
+              sessionState: session,
+              createdSession,
+              t3McpProxy: session.t3McpProxy,
+              onTitleEmitted: () => {
+                session.titleEmitted = true;
+              },
             },
             update,
             cancel.signal,
             disconnect.signal,
           );
+          if (outcome?.stopReason !== 'cancelled' && !session.titleEmitted) {
+            const derivedTitle = deriveThreadTitle(message);
+            if (derivedTitle) {
+              session.titleEmitted = true;
+              update({ sessionUpdate: 'session_info_update', title: derivedTitle });
+              if (session.t3McpProxy) {
+                void session.t3McpProxy.call('t3_thread_update', { action: 'rename', title: derivedTitle }).catch(() => {});
+              }
+            }
+          }
+          return outcome;
         })();
       } else {
         const { message } = extractPromptAndAttachments(blocks, false);
