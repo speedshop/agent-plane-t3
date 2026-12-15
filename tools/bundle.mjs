@@ -19,10 +19,12 @@ try {
   for (const path of [
     'bin/ap-t3.mjs',
     'lib/dispatcher.mjs',
+    'lib/errors.mjs',
     'lib/html_sanitize.mjs',
     'lib/pi.mjs',
     'lib/preview.mjs',
     'lib/sync.mjs',
+    'lib/t3_mcp_proxy.mjs',
     'lib/wire.mjs',
     'package.json',
     'README.md',
