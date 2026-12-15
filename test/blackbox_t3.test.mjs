@@ -110,7 +110,13 @@ function spawnAcp(home, harness, { nodePath = process.execPath, binPath = BIN_AP
   const child = spawn(
     nodePath,
     [binPath, '--ap', apBin, '--home', home, '--harness', harness],
-    { stdio: ['pipe', 'pipe', 'pipe'] },
+    {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        AP_LEASE_SECONDS: process.env.AP_LEASE_SECONDS || (IS_LIVE_TARGET ? '3600' : '300'),
+      },
+    },
   );
 
   let stderr = '';
