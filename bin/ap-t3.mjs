@@ -17,6 +17,7 @@ import {
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
+import { installProviderSettings, parseGitRemoteFromCwd, syncProjects } from '../lib/sync.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
 const HARNESSES = {
@@ -33,15 +34,35 @@ const { values: parsed } = parseArgs({
     harness: { type: 'string', default: 'pi' },
     provider: { type: 'boolean' },
     'provider-all': { type: 'boolean' },
+    'sync-projects': { type: 'string' },
+    install: { type: 'string' },
   },
 });
 
 const { ap, home, harness, provider } = parsed;
 const providerAll = parsed['provider-all'];
+const syncProjectsDir = parsed['sync-projects'];
+const installSettingsPath = parsed.install;
+
+if (syncProjectsDir !== undefined) {
+  if (!isAbsolute(home ?? '') || !isAbsolute(syncProjectsDir)) {
+    console.error('Usage: ap-t3 --home /absolute/path/to/client --sync-projects /absolute/path/to/t3-home');
+    process.exit(2);
+  }
+  const clientData = readClientJsonSafe(home);
+  const token = readOperatorToken(home);
+  const result = await syncProjects({
+    dispatcherUrl: clientData.dispatcher_url,
+    token,
+    targetDir: syncProjectsDir,
+  });
+  writeFileSync(1, JSON.stringify(result, null, 2) + '\n');
+  process.exit(0);
+}
 
 if (!isAbsolute(ap ?? '') || !isAbsolute(home ?? '') || !Object.hasOwn(HARNESSES, harness)) {
   console.error(
-    'Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client [--harness pi|claude|codex|agy] [--provider | --provider-all]',
+    'Usage: ap-t3 --ap /absolute/path/to/ap --home /absolute/path/to/client [--harness pi|claude|codex|agy] [--provider | --provider-all | --install /path/to/settings.json | --sync-projects /path/to/t3-home]',
   );
   process.exit(2);
 }
@@ -123,14 +144,25 @@ async function buildProviderEntry(targetHarness, clientData, token) {
   return [meta.key, entry];
 }
 
-if (provider || providerAll) {
+if (provider || providerAll || installSettingsPath !== undefined) {
   const clientData = readClientJsonSafe(home);
   const token = readOperatorToken(home);
-  const targets = providerAll ? Object.keys(HARNESSES) : [harness];
+  const targets = (providerAll || (installSettingsPath !== undefined && !provider))
+    ? Object.keys(HARNESSES)
+    : [harness];
   const providerInstances = {};
   for (const targetHarness of targets) {
     const [key, entry] = await buildProviderEntry(targetHarness, clientData, token);
     providerInstances[key] = entry;
+  }
+  if (installSettingsPath !== undefined) {
+    if (!isAbsolute(installSettingsPath)) {
+      console.error('--install requires an absolute path to T3 userdata/settings.json');
+      process.exit(2);
+    }
+    installProviderSettings({ settingsPath: installSettingsPath, providerInstances });
+    writeFileSync(1, JSON.stringify({ installed: installSettingsPath, providers: Object.keys(providerInstances) }, null, 2) + '\n');
+    process.exit(0);
   }
   writeFileSync(1, JSON.stringify({ providerInstances }, null, 2) + '\n');
   process.exit(0);
@@ -222,7 +254,7 @@ function resolveTargetFromCwd(cwd, fallback) {
           template: fileConfig.template,
         };
       }
-      const ghRepo = parseGhRepoFromCwd(cleanCwd);
+      const ghRepo = parseGhRepoFromCwd(cleanCwd) ?? parseGitRemoteFromCwd(cleanCwd);
       if (ghRepo) {
         return { project: undefined, repository: ghRepo, template: fileConfig.template };
       }
@@ -232,7 +264,7 @@ function resolveTargetFromCwd(cwd, fallback) {
         template: fileConfig.template,
       };
     }
-    const ghRepo = parseGhRepoFromCwd(cleanCwd);
+    const ghRepo = parseGhRepoFromCwd(cleanCwd) ?? parseGitRemoteFromCwd(cleanCwd);
     if (ghRepo) {
       return { project: undefined, repository: ghRepo, template: undefined };
     }
@@ -245,7 +277,7 @@ function resolveTargetFromCwd(cwd, fallback) {
 }
 
 const defaultTarget = {
-  project: optionalNonEmptyString(project),
+  project: optionalNonEmptyString(project) ?? (hasDispatcher && !optionalNonEmptyString(repository) ? 'scratch' : undefined),
   repository: optionalNonEmptyString(repository),
   template: optionalNonEmptyString(template),
 };

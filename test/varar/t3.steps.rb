@@ -43,9 +43,10 @@ module T3BridgeSteps
       sentences: [
         "Declared projects from Agent Plane's Dispatcher are synced into T3 Code as lightweight empty workspace directories mapped to their repository or project slug, storing zero source code or credentials on the T3 server host."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker],
-      note: "Currently targets a single configured repository in client.json; needs multi-project stub sync."
+      files: ["lib/sync.mjs", "bin/ap-t3.mjs", "test/onboarding_sync_install.test.mjs"],
+      note: "ap-t3 --sync-projects syncs Dispatcher /v1/projects into lightweight .agent-plane.json and /gh/owner/repo stubs, and ap-t3 also routes local git checkouts via .git/config."
     ),
     Rule.new(
       id: "T3-DYNAMIC-MODEL-PICKER",
