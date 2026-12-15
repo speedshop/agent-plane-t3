@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -706,8 +706,8 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.deepEqual(Object.keys(providerJson.providerInstances).sort(), ['ap_agy', 'ap_claude', 'ap_codex', 'ap_pi']);
           for (const key of ['ap_pi', 'ap_claude', 'ap_codex', 'ap_agy']) {
             const entry = providerJson.providerInstances[key];
-            assert.equal(entry.config.commandPath, bundledNode);
-            assert.equal(entry.config.commandArgs[0], bundledApT3);
+            assert.equal(realpathSync(entry.config.commandPath), realpathSync(bundledNode));
+            assert.equal(realpathSync(entry.config.commandArgs[0]), realpathSync(bundledApT3));
           }
 
           // Prove the extracted bundled runtime executes a real ACP initialize handshake
