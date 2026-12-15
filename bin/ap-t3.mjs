@@ -635,6 +635,7 @@ async function invoke(method, params) {
               thinkingLevel: session.thinkingLevel,
               attachments,
               cursor: session.cursor,
+              target: session.target ?? defaultTarget,
             },
             update,
             cancel.signal,
