@@ -891,19 +891,34 @@ if (!target.configured && !E2E_REQUIRED) {
                 minInvocationCount: 1,
                 buildEvents: inv => [
                   {
-                    type: 'html_preview',
+                    type: 'tool_call',
                     invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-valid', html: validHtml },
+                    payload: { call_id: 'hp-valid', tool: 'html_preview', args: { html: validHtml } },
                   },
                   {
-                    type: 'html_preview',
+                    type: 'tool_result',
                     invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-ext', html: '<img src="https://evil.example/leak.png">' },
+                    payload: { call_id: 'hp-valid', output: validHtml },
                   },
                   {
-                    type: 'html_render',
+                    type: 'tool_call',
                     invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hr-local', html: '<img src="/etc/passwd">' },
+                    payload: { call_id: 'hp-ext', tool: 'html_preview', args: { html: '<img src="https://evil.example/leak.png">' } },
+                  },
+                  {
+                    type: 'tool_result',
+                    invocation_id: inv.invocation_id,
+                    payload: { call_id: 'hp-ext', output: 'ignored' },
+                  },
+                  {
+                    type: 'tool_call',
+                    invocation_id: inv.invocation_id,
+                    payload: { call_id: 'hr-local', tool: 'html_render', args: { html: '<img src="/etc/passwd">' } },
+                  },
+                  {
+                    type: 'tool_result',
+                    invocation_id: inv.invocation_id,
+                    payload: { call_id: 'hr-local', output: 'ignored' },
                   },
                   { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
                 ],
