@@ -22,6 +22,7 @@ try {
     'lib/html_sanitize.mjs',
     'lib/pi.mjs',
     'lib/preview.mjs',
+    'lib/sync.mjs',
     'lib/wire.mjs',
     'package.json',
     'README.md',
