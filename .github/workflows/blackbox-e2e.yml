@@ -1,0 +1,92 @@
+name: Black-Box E2E (Cross-Repo)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: blackbox-e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  blackbox-e2e:
+    name: Full-Stack Black-Box E2E (agent-plane + ap-t3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout agent-plane-t3
+        uses: actions/checkout@v4
+        with:
+          path: t3
+
+      - name: Checkout agent-plane (main)
+        uses: actions/checkout@v4
+        with:
+          repository: speedshop/agent-plane
+          ref: main
+          path: agent-plane
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build for ap CLI
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent-plane/ap -> target
+
+      - name: Run agent-plane-t3 unit tests
+        working-directory: t3
+        run: npm test
+
+      - name: Build ap CLI binary
+        working-directory: agent-plane
+        run: cargo build --manifest-path ap/Cargo.toml
+
+      - name: Boot agent-plane Docker Compose stack (VCR replay) and run core black-box suite
+        working-directory: agent-plane
+        env:
+          VCR_MODE: replay
+          AP_BLACKBOX_KEEP_STACK: "1"
+          AP_BLACKBOX_COMPOSE_PROJECT: ap-blackbox-t3
+        run: node test/blackbox/run.mjs
+
+      - name: Run real ap-t3 ACP black-box E2E tests against live stack
+        env:
+          AP_E2E_REQUIRED: "1"
+          AP_CLIENT_HOME: ${{ github.workspace }}/agent-plane/test/blackbox/.state/ap-home
+          AP_BIN: ${{ github.workspace }}/agent-plane/ap/target/debug/ap
+        run: node --test t3/test/blackbox_t3.test.mjs
+
+      - name: Dump Docker Compose logs on failure
+        if: failure()
+        working-directory: agent-plane
+        run: |
+          if [ -f test/blackbox/.state/env ]; then
+            docker compose \
+              --project-name ap-blackbox-t3 \
+              --env-file test/blackbox/.state/env \
+              -f test/blackbox/docker-compose.yml \
+              logs --tail=80 || true
+          fi
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        working-directory: agent-plane
+        run: |
+          if [ -f test/blackbox/.state/env ]; then
+            docker compose \
+              --project-name ap-blackbox-t3 \
+              --env-file test/blackbox/.state/env \
+              -f test/blackbox/docker-compose.yml \
+              down -v --remove-orphans || true
+          fi
+          rm -rf test/blackbox/.state
