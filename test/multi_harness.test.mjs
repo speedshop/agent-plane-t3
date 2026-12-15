@@ -252,6 +252,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
 
       writeEvent({ type: 'session_info_update', title: `${state.harness}: ${state.prompt.slice(0, 20)}` });
       writeEvent({ type: 'thinking_delta', delta: 'planning...' });
+      writeEvent({ type: 'thinking_delta', payload: { text: 'verifying...' } });
       writeEvent({ type: 'tool_call', tool_call_id: 'tc_1', tool_name: 'read', input: { path: 'README.md' } });
       writeEvent({ type: 'tool_result', tool_call_id: 'tc_1', output: 'file contents' });
       writeEvent({ type: 'diff', tool_call_id: 'tc_diff', path: 'src/app.js', old_text: 'old()', new_text: 'new()' });
@@ -414,6 +415,7 @@ test('all 4 harnesses (pi, claude, codex, agy) stream normalized SSE events over
       assert.equal(reply.result.stopReason, 'end_turn');
       assert.ok(updates.some(u => u.sessionUpdate === 'session_info_update' && u.title.startsWith(`${harness}:`)));
       assert.ok(updates.some(u => u.sessionUpdate === 'agent_thought_chunk' && u.content.text === 'planning...'));
+      assert.ok(updates.some(u => u.sessionUpdate === 'agent_thought_chunk' && u.content.text === 'verifying...'));
       assert.ok(updates.some(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'tc_1' && u.title === 'read'));
       assert.ok(updates.some(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_1' && u.status === 'completed'));
       const diffUpdate = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.content?.[0]?.type === 'diff');
