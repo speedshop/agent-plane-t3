@@ -144,23 +144,7 @@ module T3BridgeSteps
     )
   ])
 
-  ALIASES = [
-    SpecRules.alias_rule(
-      "T3-ACP-PI",
-      spec: "README.md",
-      sentences: [
-        "Run a T3 Code thread against a hosted Pi session.",
-        "The ACP agent uses the public `ap` client, not a checkout or the appliance management API."
-      ]
-    ),
-    SpecRules.alias_rule(
-      "T3-READONLY-PREVIEWS",
-      spec: "README.md#open-and-revoke-an-operator-preview",
-      sentences: [
-        "The adapter only performs read-only discovery and never runs `ap preview start`, `ap preview revoke`, or `ap preview login`."
-      ]
-    )
-  ].freeze
+  ALIASES = [].freeze
 end
 
 by_sentence = Hash.new { |h, k| h[k] = [] }

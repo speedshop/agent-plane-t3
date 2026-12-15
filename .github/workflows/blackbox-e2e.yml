@@ -35,6 +35,13 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+          working-directory: t3
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -64,7 +71,14 @@ jobs:
           AP_E2E_REQUIRED: "1"
           AP_CLIENT_HOME: ${{ github.workspace }}/agent-plane/test/blackbox/.state/ap-home
           AP_BIN: ${{ github.workspace }}/agent-plane/ap/target/debug/ap
+          AP_T3_OATHS_OUT: ${{ github.workspace }}/t3/test/oath-results.json
         run: node --test t3/test/blackbox_t3.test.mjs
+
+      - name: Verify Varar oaths against black-box results
+        working-directory: t3
+        env:
+          VARAR_BLACKBOX_RESULTS: test/oath-results.json
+        run: bundle exec ruby test/varar_test.rb
 
       - name: Dump Docker Compose logs on failure
         if: failure()
