@@ -703,3 +703,20 @@ test('P3-BUG-002 & P3-BUG-007: session/new advertises /preview command and updat
     { content: 'Deploy', status: 'pending', priority: 'medium' },
   ]);
 });
+
+test('P6-BUG-006: unreachable dispatcher surfaces connectivity error instead of opaque Model is required', { timeout: 10000 }, async t => {
+  // Bind and immediately close a local port so connections fail fast with ECONNREFUSED.
+  const dead = http.createServer();
+  await new Promise(resolve => dead.listen(0, '127.0.0.1', resolve));
+  const { port } = dead.address();
+  await new Promise(resolve => dead.close(resolve));
+
+  const deadUrl = `http://127.0.0.1:${port}`;
+  const { send, next } = await spawnClient(t, { harness: 'agy', dispatcherUrl: deadUrl });
+  send(1, 'session/new', {});
+  const resp = await next();
+  assert.ok(resp.error, `expected error response, got ${JSON.stringify(resp)}`);
+  assert.match(resp.error.message, /Cannot reach Agent Plane dispatcher/);
+  assert.match(resp.error.message, new RegExp(`127\\.0\\.0\\.1:${port}`));
+  assert.doesNotMatch(resp.error.message, /Model is required/);
+});
