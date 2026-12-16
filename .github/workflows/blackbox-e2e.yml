@@ -163,6 +163,7 @@ jobs:
         uses: docker/bake-action@v6
         with:
           workdir: agent-plane
+          source: .
           files: test/blackbox/docker-bake.hcl
           load: true
 
