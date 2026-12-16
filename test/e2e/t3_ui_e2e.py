@@ -132,13 +132,22 @@ class T3CodeE2ETest(unittest.TestCase):
 
         # Disable T3's built-in local providers (matching production t3-server)
         # so every thread talks exclusively to Agent Plane via ap-t3.
+        # Keep the built-in `pi` instance enabled with a nonexistent binary and
+        # `usageAccess: "allowed"` so T3's `piUsageReader` scans the Pi-format
+        # usage logs written by `ap-t3` (`lib/usage-log.mjs`) into
+        # `$PI_CODING_AGENT_DIR/sessions/agent-plane/*.jsonl` (BUG-012).
         settings_path = cls.t3_home / "userdata" / "settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
             json.dumps(
                 {
                     "providerInstances": {
-                        "pi": {"driver": "pi", "enabled": False},
+                        "pi": {
+                            "driver": "pi",
+                            "enabled": True,
+                            "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/agent-plane-usage-reader"},
+                        },
                         "claudeAgent": {"driver": "claudeAgent", "enabled": False},
                         "codex": {"driver": "codex", "enabled": False},
                     }
@@ -447,6 +456,11 @@ class T3CodeE2ETest(unittest.TestCase):
             )
             self.assertNotIn("External URLs are forbidden", preview_body)
 
+            # Wait for the turn to settle so ap-t3 flushes usage logs on invocation_complete.
+            self.page.locator("button[aria-label='Submit message']").first.wait_for(
+                state="visible", timeout=30000
+            )
+
         self.page.goto(f"{self.base_url}/usage", wait_until="networkidle")
         body = self._wait_for_body_text("Usage", timeout_sec=15.0)
         self.assertIn("Tokens", body)
@@ -454,8 +468,15 @@ class T3CodeE2ETest(unittest.TestCase):
 
         if REAL_HARNESS_ENABLED:
             self.page.get_by_text("Tokens", exact=True).first.click()
-            self.page.wait_for_timeout(1000)
-            usage_body = self.page.locator("body").inner_text()
+            deadline = time.time() + 15.0
+            usage_body = ""
+            while time.time() < deadline:
+                usage_body = self.page.locator("body").inner_text()
+                if "No activity in this window" not in usage_body:
+                    break
+                time.sleep(0.5)
+                self.page.reload(wait_until="networkidle")
+                self.page.get_by_text("Tokens", exact=True).first.click()
             self.assertNotIn(
                 "No activity in this window",
                 usage_body,
