@@ -310,6 +310,13 @@ async function refreshCatalog(target = defaultTarget) {
     if (err instanceof ProtocolError && (err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 422)) {
       throw err;
     }
+    if (catalog.models.length === 0) {
+      const detail = err?.cause?.code || err?.code || err?.message || 'unreachable';
+      throw new ProtocolError(
+        `Cannot reach Agent Plane dispatcher at ${dispatcherConfig.dispatcherUrl}: ${detail}`,
+        -32000,
+      );
+    }
     // Keep last known catalog or static fallback when Dispatcher is unreachable.
   }
   return catalog;
