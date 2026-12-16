@@ -216,7 +216,15 @@ async function spawnBridge(t, { dispatcherUrl, signed = false }) {
 
   const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
   const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  const next = async () => JSON.parse((await output.next()).value);
+  const next = async () => {
+    while (true) {
+      const msg = JSON.parse((await output.next()).value);
+      if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
+        continue;
+      }
+      return msg;
+    }
+  };
 
   send(0, 'initialize', { protocolVersion: 1, clientInfo: { name: 't3-code', version: '0.1.13' } });
   await next();

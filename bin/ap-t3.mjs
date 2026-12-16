@@ -843,6 +843,27 @@ async function dispatch(request) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new ProtocolError('Invalid parameters');
     const result = await invoke(method, params);
     if (validId) send({ id, result });
+    if (method === 'session/new' || method === 'session/resume') {
+      const advertisedSessionId = method === 'session/new' ? result?.sessionId : params?.sessionId;
+      if (typeof advertisedSessionId === 'string' && advertisedSessionId.length > 0) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: advertisedSessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [
+                {
+                  name: 'preview',
+                  description: 'Show or revoke a preview URL for a sandbox port',
+                  input: { hint: 'PORT (1024-65535) or revoke PREVIEW_ID' },
+                },
+              ],
+            },
+          },
+        });
+      }
+    }
   } catch (error) {
     const { code, message } = error instanceof ProtocolError ? error : new ProtocolError('Agent Plane operation failed', -32000);
     if (validId) send({ id, error: { code, message } });
