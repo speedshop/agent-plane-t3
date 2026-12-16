@@ -818,14 +818,24 @@ describe('Layer B: unmocked ap-t3 <-> Contract Control Plane E2E', () => {
     try {
       await acp.request('initialize', { protocolVersion: 1, clientInfo: { name: 't3-code', version: '0.1.13' } });
 
-      // BUG-015: unauthorized GitHub repo
+      // BUG-015: unauthorized GitHub repo opens cleanly and returns a human-readable refusal on prompt
+      // (so T3's AcpAdapter.openSession does not discard the error behind "Failed to open acpRegistry provider session...")
       const denied = await acp.request('session/new', { cwd: unauthorizedGhDir });
-      assert.equal(denied.result, undefined);
-      assert.ok(denied.error?.message, 'expected error message');
-      assert.match(denied.error.message, /not authorized/i);
-      assert.ok(denied.error.message.includes('nonexistent-qa-org-xyz/private-secret-repo'));
-      assert.equal(denied.error.message.includes('provider-session:'), false);
-      assert.notEqual(denied.error.message, 'repository_not_allowed');
+      assert.equal(denied.error, undefined, `expected deferred auth session, got: ${JSON.stringify(denied.error)}`);
+      const deniedPrompt = await acp.request('session/prompt', {
+        sessionId: denied.result.sessionId,
+        prompt: [{ type: 'text', text: 'Hello' }],
+      });
+      assert.equal(deniedPrompt.error, undefined);
+      assert.equal(deniedPrompt.result.stopReason, 'refusal');
+      const refusalText = acp.getUpdates()
+        .filter(u => u.sessionId === denied.result.sessionId && u.update?.sessionUpdate === 'agent_message_chunk')
+        .map(u => u.update.content?.text ?? '')
+        .join('');
+      assert.match(refusalText, /not authorized/i);
+      assert.ok(refusalText.includes('nonexistent-qa-org-xyz/private-secret-repo'));
+      assert.equal(refusalText.includes('provider-session:'), false);
+      assert.notEqual(refusalText, 'repository_not_allowed');
 
       // BUG-003: BrokerClient::Unconfirmed mapped to human-readable message
       const { result: { sessionId } } = await acp.request('session/new', {});
@@ -867,7 +877,7 @@ describe('Layer B: unmocked ap-t3 <-> Contract Control Plane E2E', () => {
     }
   });
 
-  test('BUG-022: allows set_model before launch, rejects mid-session model switch with clear ACP error', async () => {
+  test('BUG-022: allows set_model and set_config_option before and after launch, sending updated model on next turn', async () => {
     await ready;
     const acp = spawnAcp(clientHome, 'claude');
     try {
@@ -878,29 +888,39 @@ describe('Layer B: unmocked ap-t3 <-> Contract Control Plane E2E', () => {
       const preSwitch = await acp.request('session/set_model', { sessionId, modelId: 'claude-sonnet-5-5' });
       assert.equal(preSwitch.error, undefined);
 
-      // First prompt launches the remote session pinned to claude-sonnet-5-5
+      // First prompt launches the remote session on claude-sonnet-5-5
       const turn = await acp.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: 'Launch session' }],
       });
       assert.equal(turn.error, undefined);
 
-      // Mid-session switch to a different model must return a clear ACP error
+      // Mid-session switch to another authorized model succeeds
       const midSwitch = await acp.request('session/set_model', { sessionId, modelId: 'claude-opus-5-5' });
-      assert.equal(midSwitch.result, undefined, 'mid-session model switch must not silently succeed');
-      assert.match(midSwitch.error?.message ?? '', /mid-session|locked|new thread/i);
+      assert.equal(midSwitch.error, undefined, `mid-session set_model failed: ${JSON.stringify(midSwitch.error)}`);
 
       const midConfigSwitch = await acp.request('session/set_config_option', {
         sessionId,
         configId: 'model',
-        value: 'claude-opus-5-5',
+        value: 'claude-haiku-5-5',
       });
-      assert.equal(midConfigSwitch.result, undefined, 'mid-session set_config_option(model) must not silently succeed');
-      assert.match(midConfigSwitch.error?.message ?? '', /mid-session|locked|new thread/i);
+      assert.equal(midConfigSwitch.error, undefined, `mid-session set_config_option failed: ${JSON.stringify(midConfigSwitch.error)}`);
+      assert.equal(
+        midConfigSwitch.result.configOptions.find(o => o.id === 'model')?.currentValue,
+        'claude-haiku-5-5',
+      );
 
-      // Re-selecting the same model is a harmless no-op
-      const sameModel = await acp.request('session/set_model', { sessionId, modelId: 'claude-sonnet-5-5' });
-      assert.equal(sameModel.error, undefined);
+      // Next prompt runs with the switched model
+      const turn2 = await acp.request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: 'Second turn on switched model' }],
+      });
+      assert.equal(turn2.error, undefined);
+
+      // Disallowed model is still rejected mid-session
+      const badSwitch = await acp.request('session/set_model', { sessionId, modelId: 'nonexistent-model' });
+      assert.equal(badSwitch.result, undefined);
+      assert.ok(badSwitch.error?.message);
     } finally {
       await acp.close();
     }

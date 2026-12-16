@@ -523,11 +523,24 @@ async function invoke(method, params) {
   if (!initialized) throw new ProtocolError('Initialize first', -32600);
   if (method === 'session/new') {
     const target = resolveTargetFromCwd(params.cwd, defaultTarget);
-    const sessionCatalog = await refreshCatalog(target);
+    let sessionCatalog;
+    let authError = null;
+    try {
+      sessionCatalog = await refreshCatalog(target);
+    } catch (err) {
+      if (dispatcherConfig && err instanceof ProtocolError && err.code === -32602) {
+        authError = err.message;
+        sessionCatalog = catalog;
+      } else {
+        throw err;
+      }
+    }
     const requestedModel = params.modelId ?? params.model ?? sessionCatalog.defaultModelId;
     const selectedEntry = sessionCatalog.models.find(m => m.modelId === requestedModel);
     const requestedThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
-    const validated = await validateSelection(requestedModel, requestedThinking, target, sessionCatalog);
+    const validated = authError
+      ? null
+      : await validateSelection(requestedModel, requestedThinking, target, sessionCatalog);
 
     if (dispatcherConfig) {
       const resolvedTarget = {
@@ -541,6 +554,8 @@ async function invoke(method, params) {
       sessions.set(sessionId, {
         mode: 'dispatcher',
         created: false,
+        hasCompletedTurn: false,
+        authError,
         harnessId: null,
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
@@ -578,6 +593,7 @@ async function invoke(method, params) {
       sessions.set(sessionId, {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
         created: true,
+        hasCompletedTurn: true,
         modelId: defaultEntry?.modelId,
         thinkingLevel: defaultEntry?.defaultThinkingLevel,
         target: {
@@ -604,7 +620,7 @@ async function invoke(method, params) {
       const target = session.target ?? defaultTarget;
       const sessionCatalog = await refreshCatalog(target);
       const nextModel = params.modelId;
-      if (session.created !== false && nextModel !== session.modelId) {
+      if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
         throw new ProtocolError(
           `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
           -32602,
@@ -627,7 +643,7 @@ async function invoke(method, params) {
       const sessionCatalog = await refreshCatalog(target);
       if (params.configId === 'model') {
         const nextModel = params.value;
-        if (session.created !== false && nextModel !== session.modelId) {
+        if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
           throw new ProtocolError(
             `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
             -32602,
@@ -662,7 +678,17 @@ async function invoke(method, params) {
     case 'session/close':
       if (session.active) {
         session.active.cancel.abort();
-        await session.active.result;
+        await session.active.result.catch(() => {});
+      }
+      if (session.mode === 'dispatcher' && session.created !== false && !session.hasCompletedTurn) {
+        const target = session.target ?? defaultTarget;
+        await deleteSession(dispatcherConfig, sessionId, {
+          harnessId: session.harnessId,
+          project: target.project,
+          repository: target.repository,
+          compartment: target.compartment,
+          policyRevision: target.policyRevision,
+        }).catch(() => {});
       }
       sessions.delete(sessionId);
       return {};
@@ -699,6 +725,13 @@ async function invoke(method, params) {
         }
         result = runPreview({ ap, home, previewOrigin }, sessionId, command, update, cancel.signal, disconnect.signal);
       } else if (session.mode === 'dispatcher') {
+        if (session.authError) {
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: session.authError },
+          });
+          return { stopReason: 'refusal' };
+        }
         const { message, attachments } = extractPromptAndAttachments(blocks, true);
         result = (async () => {
           let effectiveSessionId = sessionId;
@@ -723,28 +756,48 @@ async function invoke(method, params) {
             session.created = true;
             session.harnessId = created.harness_id;
           }
-          const outcome = await promptDispatcher(
-            dispatcherConfig,
-            effectiveSessionId,
-            {
-              message,
-              harness,
-              model: session.modelId,
-              thinkingLevel: session.thinkingLevel,
-              attachments,
-              cursor: session.cursor,
-              target: session.target ?? defaultTarget,
-              sessionState: session,
-              createdSession,
-              t3McpProxy: session.t3McpProxy,
-              onTitleEmitted: () => {
-                session.titleEmitted = true;
+          let outcome;
+          try {
+            outcome = await promptDispatcher(
+              dispatcherConfig,
+              effectiveSessionId,
+              {
+                message,
+                harness,
+                model: session.modelId,
+                thinkingLevel: session.thinkingLevel,
+                attachments,
+                cursor: session.cursor,
+                target: session.target ?? defaultTarget,
+                sessionState: session,
+                createdSession,
+                t3McpProxy: session.t3McpProxy,
+                onTitleEmitted: () => {
+                  session.titleEmitted = true;
+                },
               },
-            },
-            update,
-            cancel.signal,
-            disconnect.signal,
-          );
+              update,
+              cancel.signal,
+              disconnect.signal,
+            );
+          } catch (err) {
+            if (createdSession && !session.hasCompletedTurn && !cancel.signal.aborted && !disconnect.signal.aborted) {
+              const target = session.target ?? defaultTarget;
+              await deleteSession(dispatcherConfig, effectiveSessionId, {
+                harnessId: session.harnessId,
+                project: target.project,
+                repository: target.repository,
+                compartment: target.compartment,
+                policyRevision: target.policyRevision,
+              }).catch(() => {});
+              session.created = false;
+              session.harnessId = null;
+            }
+            throw err;
+          }
+          if (outcome?.stopReason !== 'cancelled') {
+            session.hasCompletedTurn = true;
+          }
           if (outcome?.stopReason !== 'cancelled' && !session.titleEmitted) {
             const derivedTitle = deriveThreadTitle(message);
             if (derivedTitle) {
