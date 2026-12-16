@@ -1,3 +1,4 @@
 tmp/
 /vendor/
 test/oath-results.json
+test/e2e/artifacts/

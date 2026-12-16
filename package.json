@@ -6,5 +6,10 @@
   "engines": { "node": ">=24" },
   "bin": { "ap-t3": "bin/ap-t3.mjs" },
   "files": ["bin", "lib"],
-  "scripts": { "test": "node --test", "bundle": "node tools/bundle.mjs" }
+  "scripts": {
+    "test": "node --test",
+    "test:e2e": "node script/run_t3_e2e.mjs",
+    "test:contracts": "node --test test/blackbox_t3.test.mjs",
+    "bundle": "node tools/bundle.mjs"
+  }
 }

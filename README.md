@@ -60,11 +60,13 @@ Start your app in the workspace, then send `/preview 3000` (using your app's por
 ## Development & bundling
 
 ```sh
-node --test
+npm test
+AP_CLIENT_HOME=/path/to/client AP_BIN=/path/to/ap npm run test:e2e
+AP_CLIENT_HOME=/path/to/client AP_BIN=/path/to/ap npm run test:contracts
 node tools/bundle.mjs /absolute/path/to/output
 ```
 
-`tools/bundle.mjs` packages the adapter alongside the Node runtime into a standalone archive.
+`test:e2e` boots a pinned real T3 Code server (`t3 serve --mode web`) and drives it with Playwright against a real Agent Plane stack. `tools/bundle.mjs` packages the adapter alongside the Node runtime into a standalone archive.
 
 ## License
 
