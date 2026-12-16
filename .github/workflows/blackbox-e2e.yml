@@ -1,4 +1,4 @@
-name: Black-Box E2E (Cross-Repo)
+name: T3 Code E2E & Dispatcher Contracts
 
 on:
   push:
@@ -12,9 +12,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  T3_VERSION: "0.1.14-nightly.20261130.5465"
+
 jobs:
   blackbox-e2e:
-    name: Full-Stack Black-Box E2E (agent-plane + ap-t3)
+    name: Real T3 Code E2E & Dispatcher Contracts
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -35,6 +38,18 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Python & Playwright (for real T3 Code UI E2E)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright Chromium and pinned T3 Code server
+        run: |
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install chromium --with-deps
+          npm install -g --no-audit --no-fund "t3@${T3_VERSION}"
+          t3 --version
+
       - name: Setup Ruby
         uses: ruby/setup-ruby@v1
         with:
@@ -50,7 +65,7 @@ jobs:
         with:
           workspaces: agent-plane/ap -> target
 
-      - name: Run agent-plane-t3 unit tests
+      - name: Run agent-plane-t3 local checks
         working-directory: t3
         run: npm test
 
@@ -58,7 +73,7 @@ jobs:
         working-directory: agent-plane
         run: cargo build --manifest-path ap/Cargo.toml
 
-      - name: Boot agent-plane Docker Compose stack (VCR replay) and run core black-box suite
+      - name: Boot real agent-plane Docker Compose stack (VCR replay)
         working-directory: agent-plane
         env:
           VCR_MODE: replay
@@ -66,7 +81,16 @@ jobs:
           AP_BLACKBOX_COMPOSE_PROJECT: ap-blackbox-t3
         run: node test/blackbox/run.mjs
 
-      - name: Run real ap-t3 ACP black-box E2E tests against live stack
+      - name: Run pinned real T3 Code Playwright E2E against real agent-plane stack
+        env:
+          AP_E2E_REQUIRED: "1"
+          AP_CLIENT_HOME: ${{ github.workspace }}/agent-plane/test/blackbox/.state/ap-home
+          AP_BIN: ${{ github.workspace }}/agent-plane/ap/target/debug/ap
+          AP_LEASE_SECONDS: "300"
+          AP_T3_E2E_ARTIFACTS: ${{ github.workspace }}/t3/test/e2e/artifacts
+        run: node t3/script/run_t3_e2e.mjs
+
+      - name: Run real ap-t3 <-> Dispatcher contract tests and record Varar oaths
         env:
           AP_E2E_REQUIRED: "1"
           AP_CLIENT_HOME: ${{ github.workspace }}/agent-plane/test/blackbox/.state/ap-home
@@ -75,11 +99,19 @@ jobs:
           AP_T3_OATHS_OUT: ${{ github.workspace }}/t3/test/oath-results.json
         run: node --test t3/test/blackbox_t3.test.mjs
 
-      - name: Verify Varar oaths against black-box results
+      - name: Verify Varar oaths against real Dispatcher contract results
         working-directory: t3
         env:
           VARAR_BLACKBOX_RESULTS: test/oath-results.json
         run: bundle exec ruby test/varar_test.rb
+
+      - name: Upload Playwright E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3-e2e-artifacts
+          path: t3/test/e2e/artifacts
+          if-no-files-found: ignore
 
       - name: Dump Docker Compose logs on failure
         if: failure()
