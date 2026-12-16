@@ -247,3 +247,25 @@ test('ap-t3 routes a local git checkout via .git/config remote.origin.url even w
   assert.ok(sessionRes.result?.sessionId);
   assert.equal(seenDiscover.some(d => d.repository === 'puma/puma'), true);
 });
+
+test('BUG-012: installProviderSettings enables pi provider with usageAccess=allowed so T3 scans agent-plane usage JSONL', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ap-t3-usage-settings-'));
+  const settingsPath = join(dir, 'settings.json');
+  writeFileSync(settingsPath, JSON.stringify({ theme: 'dark', providerInstances: { pi: { driver: 'pi', enabled: false } } }), 'utf8');
+
+  const merged = installProviderSettings({
+    settingsPath,
+    providerInstances: { 'ap-claude': { driver: 'acpRegistry', enabled: true } },
+  });
+  assert.equal(merged.providerInstances.pi.driver, 'pi');
+  assert.equal(merged.providerInstances.pi.enabled, true);
+  assert.equal(merged.providerInstances.pi.usageAccess, 'allowed');
+
+  // Respects explicit user denial
+  writeFileSync(settingsPath, JSON.stringify({ providerInstances: { pi: { driver: 'pi', enabled: true, usageAccess: 'denied' } } }), 'utf8');
+  const denied = installProviderSettings({
+    settingsPath,
+    providerInstances: { 'ap-claude': { driver: 'acpRegistry', enabled: true } },
+  });
+  assert.equal(denied.providerInstances.pi.usageAccess, 'denied');
+});

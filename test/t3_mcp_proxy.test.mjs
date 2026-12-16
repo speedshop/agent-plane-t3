@@ -137,4 +137,22 @@ describe('presentBackendError and deriveThreadTitle', () => {
     assert.equal(deriveThreadTitle(wrapped), 'Fix the race condition in session resume');
     assert.equal(deriveThreadTitle('[Attached image]'), null);
   });
+
+  test('P3-BUG-008: T3McpProxy coerces stringified integer height on html_render and width on html_preview', () => {
+    const proxy = new T3McpProxy({ endpoint: 'http://127.0.0.1:9999/mcp', token: 'tok' });
+    const renderArgs = proxy.sanitizeArguments('html_render', {
+      title: 'Chart',
+      html: '<h1>Hi</h1>',
+      height: '150',
+    });
+    assert.equal(renderArgs.height, 150);
+    assert.equal(typeof renderArgs.height, 'number');
+
+    const previewArgs = proxy.sanitizeArguments('html_preview', {
+      html: '<h1>Hi</h1>',
+      width: '640',
+    });
+    assert.equal(previewArgs.width, 640);
+    assert.equal(typeof previewArgs.width, 'number');
+  });
 });

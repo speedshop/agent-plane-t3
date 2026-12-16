@@ -32,7 +32,15 @@ async function client(t, name = 't3-code', previewOrigin) {
   });
   const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
   const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  const next = async () => JSON.parse((await output.next()).value);
+  const next = async () => {
+    while (true) {
+      const msg = JSON.parse((await output.next()).value);
+      if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
+        continue;
+      }
+      return msg;
+    }
+  };
   const calls = () => existsSync(join(home, 'calls')) ? readFileSync(join(home, 'calls'), 'utf8').trim().split('\n') : [];
   const fixtures = entries => writeFileSync(join(home, 'preview-fixture.json'), JSON.stringify(entries));
   send(0, 'initialize', { protocolVersion: 2, clientInfo: { name, version: '0.0.0' } });

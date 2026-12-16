@@ -237,6 +237,26 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
         return;
       }
 
+      if (state.prompt === 'plan-steps') {
+        writeEvent({
+          type: 'tool_call',
+          tool_call_id: 'tc_plan_1',
+          tool_name: 'update_steps',
+          input: {
+            steps: [
+              { title: 'Check config', status: 'done' },
+              { title: 'Run tests', status: 'in_progress' },
+              { title: 'Deploy', status: 'pending' },
+            ],
+          },
+        });
+        writeEvent({ type: 'tool_result', tool_call_id: 'tc_plan_1', output: 'OK' });
+        writeEvent({ type: 'text_delta', delta: 'Updated plan.' });
+        writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+        res.end();
+        return;
+      }
+
       if (state.prompt === 'html-good-inline') {
         writeEvent({
           type: 'tool_call',
@@ -316,11 +336,21 @@ async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-o
 
   const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
   const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  const next = async () => JSON.parse((await output.next()).value);
+  const advertisedCommands = [];
+  const next = async () => {
+    while (true) {
+      const msg = JSON.parse((await output.next()).value);
+      if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
+        advertisedCommands.push(msg.params.update.availableCommands);
+        continue;
+      }
+      return msg;
+    }
+  };
 
   send(0, 'initialize', { protocolVersion: 1, clientInfo: { name: 't3-code', version: '0.1.13' } });
   const init = await next();
-  return { send, next, init, home };
+  return { send, next, init, home, advertisedCommands };
 }
 
 test('--provider and --provider-all emit all 4 harnesses with live discovery and offline fallback', { timeout: 10000 }, async t => {
@@ -641,4 +671,35 @@ test('prompt sanitization strips T3 host-tool instructions uniformly on non-Pi h
   }
   const text = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
   assert.equal(text, `[claude:claude-sonnet-4-5] ${mode}\n\nRefactor module`);
+});
+
+test('P3-BUG-002 & P3-BUG-007: session/new advertises /preview command and update_steps emits ACP plan update', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const { send, next, advertisedCommands } = await spawnClient(t, { harness: 'agy', dispatcherUrl: disp.dispatcherUrl });
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'plan-steps' }] });
+  const updates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) break;
+    updates.push(msg.params.update);
+  }
+
+  // P3-BUG-002: /preview advertised in available_commands_update
+  assert.ok(advertisedCommands.length >= 1, 'expected available_commands_update after session/new');
+  assert.ok(
+    advertisedCommands[0].some(c => c.name === 'preview'),
+    `expected preview command in ${JSON.stringify(advertisedCommands[0])}`,
+  );
+
+  // P3-BUG-007: update_steps emits ACP plan update
+  const planUpdate = updates.find(u => u.sessionUpdate === 'plan');
+  assert.ok(planUpdate, `expected ACP plan update in ${JSON.stringify(updates)}`);
+  assert.deepEqual(planUpdate.entries, [
+    { content: 'Check config', status: 'completed', priority: 'medium' },
+    { content: 'Run tests', status: 'in_progress', priority: 'medium' },
+    { content: 'Deploy', status: 'pending', priority: 'medium' },
+  ]);
 });

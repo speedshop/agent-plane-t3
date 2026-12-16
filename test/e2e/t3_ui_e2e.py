@@ -380,13 +380,13 @@ class T3CodeE2ETest(unittest.TestCase):
         expected_providers = ("Agent Plane Pi", "Agent Plane Claude", "Agent Plane Codex")
         while time.time() < deadline:
             body = self.page.locator("body").inner_text()
-            if all(re.search(rf"{re.escape(p)}\s+Available", body) for p in expected_providers):
+            if all(re.search(rf"{re.escape(p)}\s+(?:v\S+\s+)?Available", body) for p in expected_providers):
                 break
             time.sleep(0.4)
         for provider_name in expected_providers:
             self.assertRegex(
                 body,
-                rf"{re.escape(provider_name)}\s+Available",
+                rf"{re.escape(provider_name)}\s+(?:v\S+\s+)?Available",
                 f"Expected {provider_name} to report Available in T3 /settings/providers:\n{body[:2000]}",
             )
 
