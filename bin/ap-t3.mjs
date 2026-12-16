@@ -614,7 +614,7 @@ async function invoke(method, params) {
         },
         cursor: { lastSequence: 0 },
         t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
-        titleEmitted: false,
+        titleEmitted: true,
       });
     } else if (!existing.t3McpProxy) {
       existing.t3McpProxy = T3McpProxy.fromAcpParams(params, process.env);
@@ -732,7 +732,13 @@ async function invoke(method, params) {
         if (!blocks.every(part => part?.type === 'text' && typeof part.text === 'string')) {
           throw new ProtocolError('Only text prompts are supported');
         }
-        result = runPreview({ ap, home, previewOrigin }, sessionId, command, update, cancel.signal, disconnect.signal);
+        const effectiveSessionId = session.mode === 'dispatcher'
+          ? (session.dispatcherSessionId ?? sessionId)
+          : sessionId;
+        const previewConfig = session.mode === 'dispatcher'
+          ? { mode: 'dispatcher', dispatcher: dispatcherConfig, previewOrigin }
+          : { mode: 'ap', ap, home, previewOrigin };
+        result = runPreview(previewConfig, effectiveSessionId, command, update, cancel.signal, disconnect.signal);
       } else if (session.mode === 'dispatcher') {
         if (session.authError) {
           update({
@@ -807,10 +813,11 @@ async function invoke(method, params) {
             }
             throw err;
           }
+          const isFirstCompletedTurn = !session.hasCompletedTurn;
           if (outcome?.stopReason !== 'cancelled') {
             session.hasCompletedTurn = true;
           }
-          if (outcome?.stopReason !== 'cancelled' && !session.titleEmitted) {
+          if (outcome?.stopReason !== 'cancelled' && isFirstCompletedTurn && !session.titleEmitted) {
             const derivedTitle = deriveThreadTitle(message);
             if (derivedTitle) {
               session.titleEmitted = true;
