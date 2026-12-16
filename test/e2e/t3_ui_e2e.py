@@ -183,8 +183,8 @@ class T3CodeE2ETest(unittest.TestCase):
         if not synced:
             raise RuntimeError(f"Expected synced projects from real Dispatcher, got: {cls.sync_data}")
         cls.primary_project = next(
-            (p for p in synced if p.get("name") in ("demo-app", "scratch")),
-            synced[0],
+            (p for p in synced if p.get("name") == "scratch"),
+            next((p for p in synced if p.get("name") == "demo-app"), synced[0]),
         )
         cls.primary_project_dir = Path(cls.primary_project["path"])
 
@@ -433,14 +433,33 @@ class T3CodeE2ETest(unittest.TestCase):
         self.assertNotIn("BrokerClient::", body)
 
     def test_05_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
-        """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply + Usage."""
+        """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply, sandbox bash, html_preview, and Usage."""
         if REAL_HARNESS_ENABLED:
-            # Start a fresh thread in the authorized synced project and send a real turn.
+            # Start a fresh thread in the authorized synced project (`scratch`) and run real turns.
             self.page.locator("button[aria-label='Projects']").first.click()
             self.page.get_by_text(self.primary_project_dir.name, exact=False).first.click()
             self.page.locator("button[aria-label='New thread']").first.click()
+
+            # 1. Streamed text completion through real smolvm harness + model-gateway + Broker.
             self._submit_prompt("Reply with exact token REAL_T3_E2E_OK")
-            self._wait_for_body_text("REAL_T3_E2E_OK", timeout_sec=90.0)
+            self._wait_for_body_text("REAL_T3_E2E_OK", timeout_sec=120.0)
+
+            # 2. Real on-demand smolvm sandbox bash execution visible in T3 thread UI.
+            self._submit_prompt("SCRIPT_SANDBOX_BASH:echo T3_REAL_SBX_OK")
+            self._wait_for_body_text("T3_REAL_SBX_OK", timeout_sec=180.0)
+
+            # 3. Real html_preview through real mcp-gateway -> Dispatcher /mcp/t3 -> ap-t3 -> real T3 local MCP server.
+            self._submit_prompt(
+                'SCRIPT_HTML_PREVIEW:QA Preview|<div class="ok"><h1>T3_PREVIEW_OK</h1>'
+                '<img src="data:image/png;base64,iVBORw0KGgo="></div>'
+            )
+            preview_body = self._wait_for_body_text("HTML_PREVIEW_RESULT:", timeout_sec=90.0)
+            self.assertNotIn(
+                "T3 UI tools are not connected",
+                preview_body,
+                f"Expected real T3 local MCP server to execute html_preview:\n{preview_body[:2500]}",
+            )
+            self.assertNotIn("External URLs are forbidden", preview_body)
 
         self.page.goto(f"{self.base_url}/usage", wait_until="networkidle")
         body = self._wait_for_body_text("Usage", timeout_sec=15.0)
