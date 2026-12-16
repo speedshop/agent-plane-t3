@@ -132,13 +132,22 @@ class T3CodeE2ETest(unittest.TestCase):
 
         # Disable T3's built-in local providers (matching production t3-server)
         # so every thread talks exclusively to Agent Plane via ap-t3.
+        # Keep the built-in `pi` instance enabled with a nonexistent binary and
+        # `usageAccess: "allowed"` so T3's `piUsageReader` scans the Pi-format
+        # usage logs written by `ap-t3` (`lib/usage-log.mjs`) into
+        # `$PI_CODING_AGENT_DIR/sessions/agent-plane/*.jsonl` (BUG-012).
         settings_path = cls.t3_home / "userdata" / "settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
             json.dumps(
                 {
                     "providerInstances": {
-                        "pi": {"driver": "pi", "enabled": False},
+                        "pi": {
+                            "driver": "pi",
+                            "enabled": True,
+                            "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/agent-plane-usage-reader"},
+                        },
                         "claudeAgent": {"driver": "claudeAgent", "enabled": False},
                         "codex": {"driver": "codex", "enabled": False},
                     }
@@ -183,8 +192,8 @@ class T3CodeE2ETest(unittest.TestCase):
         if not synced:
             raise RuntimeError(f"Expected synced projects from real Dispatcher, got: {cls.sync_data}")
         cls.primary_project = next(
-            (p for p in synced if p.get("name") in ("demo-app", "scratch")),
-            synced[0],
+            (p for p in synced if p.get("name") == "scratch"),
+            next((p for p in synced if p.get("name") == "demo-app"), synced[0]),
         )
         cls.primary_project_dir = Path(cls.primary_project["path"])
 
@@ -421,26 +430,36 @@ class T3CodeE2ETest(unittest.TestCase):
         self.assertNotIn("Set a valid preview_origin", body)
         self.assertNotIn("Failed to open acpRegistry provider session", body)
 
-    def test_04_unauthorized_repo_renders_clear_refusal_in_t3_ui(self):
-        """BUG-015: Unauthorized repo shows clean Agent Plane refusal instead of opaque session error."""
-        self._add_local_project(self.unauth_project_dir)
-        self._submit_prompt("Confirm unauthorized repository refusal in T3 UI")
-        body = self._wait_for_body_text(
-            f"Repository '{self.unauth_repo}' is not authorized in Agent Plane",
-            timeout_sec=20.0,
-        )
-        self.assertNotIn("Failed to open acpRegistry provider session", body)
-        self.assertNotIn("BrokerClient::", body)
-
-    def test_05_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
-        """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply + Usage."""
+    def test_04_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
+        """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply, sandbox bash, html_preview, and Usage."""
         if REAL_HARNESS_ENABLED:
-            # Start a fresh thread in the authorized synced project and send a real turn.
-            self.page.locator("button[aria-label='Projects']").first.click()
-            self.page.get_by_text(self.primary_project_dir.name, exact=False).first.click()
-            self.page.locator("button[aria-label='New thread']").first.click()
-            self._submit_prompt("Reply with exact token REAL_T3_E2E_OK")
-            self._wait_for_body_text("REAL_T3_E2E_OK", timeout_sec=90.0)
+            # Reuse the active authorized `scratch` thread opened in test_02 (after read-only /preview in test_03).
+            # Every assertion waits for output that does NOT appear in the user prompt text itself.
+            # 1. Streamed text completion through real smolvm harness + model-gateway + Broker.
+            self._submit_prompt("SCRIPT_ECHO_MODEL")
+            self._wait_for_body_text("SCRIPTED_MODEL:", timeout_sec=120.0)
+
+            # 2. Real on-demand smolvm sandbox bash execution (evaluates arithmetic inside microVM).
+            self._submit_prompt("SCRIPT_SANDBOX_BASH:printf 'T3_SBX_%s\\n' $((21 + 21))")
+            self._wait_for_body_text("T3_SBX_42", timeout_sec=180.0)
+
+            # 3. Real html_preview through real mcp-gateway -> Dispatcher /mcp/t3 -> ap-t3 -> real T3 local MCP server.
+            self._submit_prompt(
+                'SCRIPT_HTML_PREVIEW:QA Preview|<div class="ok"><h1>T3_PREVIEW_OK</h1>'
+                '<img src="data:image/png;base64,iVBORw0KGgo="></div>'
+            )
+            preview_body = self._wait_for_body_text("HTML_PREVIEW_RESULT:", timeout_sec=90.0)
+            self.assertNotIn(
+                "T3 UI tools are not connected",
+                preview_body,
+                f"Expected real T3 local MCP server to execute html_preview:\n{preview_body[:2500]}",
+            )
+            self.assertNotIn("External URLs are forbidden", preview_body)
+
+            # Wait for the turn to settle so ap-t3 flushes usage logs on invocation_complete.
+            self.page.locator("button[aria-label='Submit message']").first.wait_for(
+                state="visible", timeout=30000
+            )
 
         self.page.goto(f"{self.base_url}/usage", wait_until="networkidle")
         body = self._wait_for_body_text("Usage", timeout_sec=15.0)
@@ -449,13 +468,32 @@ class T3CodeE2ETest(unittest.TestCase):
 
         if REAL_HARNESS_ENABLED:
             self.page.get_by_text("Tokens", exact=True).first.click()
-            self.page.wait_for_timeout(1000)
-            usage_body = self.page.locator("body").inner_text()
+            deadline = time.time() + 15.0
+            usage_body = ""
+            while time.time() < deadline:
+                usage_body = self.page.locator("body").inner_text()
+                if "No activity in this window" not in usage_body:
+                    break
+                time.sleep(0.5)
+                self.page.reload(wait_until="networkidle")
+                self.page.get_by_text("Tokens", exact=True).first.click()
             self.assertNotIn(
                 "No activity in this window",
                 usage_body,
                 f"BUG-012 regression: Usage -> Tokens stayed empty after real turn:\n{usage_body[:2000]}",
             )
+
+    def test_05_unauthorized_repo_renders_clear_refusal_in_t3_ui(self):
+        """BUG-015: Unauthorized repo shows clean Agent Plane refusal instead of opaque session error."""
+        self.page.goto(f"{self.base_url}/", wait_until="networkidle")
+        self._add_local_project(self.unauth_project_dir)
+        self._submit_prompt("Confirm unauthorized repository refusal in T3 UI")
+        body = self._wait_for_body_text(
+            f"Repository '{self.unauth_repo}' is not authorized in Agent Plane",
+            timeout_sec=20.0,
+        )
+        self.assertNotIn("Failed to open acpRegistry provider session", body)
+        self.assertNotIn("BrokerClient::", body)
 
 
 if __name__ == "__main__":

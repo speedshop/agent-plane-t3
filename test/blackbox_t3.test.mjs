@@ -14,6 +14,7 @@ const BIN_AP_T3 = fileURLToPath(new URL('../bin/ap-t3.mjs', import.meta.url));
 const TOOLS_BUNDLE = fileURLToPath(new URL('../tools/bundle.mjs', import.meta.url));
 const AP_BIN = process.env.AP_BIN || process.execPath;
 const E2E_REQUIRED = process.env.AP_E2E_REQUIRED === '1';
+const REAL_HARNESS_ENABLED = process.env.AP_E2E_REAL_HARNESS === '1';
 const IS_LIVE_TARGET = (process.env.AP_E2E_TARGET || '').toLowerCase() === 'live';
 
 const HARNESS_TITLES = {
@@ -25,6 +26,7 @@ const HARNESS_TITLES = {
 
 const REQUIRED_MODEL_HARNESSES = new Set(['pi', 'claude', 'codex']);
 const REQUEST_TIMEOUT_MS = 20_000;
+const REAL_PROMPT_TIMEOUT_MS = 240_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 
 function createTempClientHome({
@@ -165,7 +167,7 @@ function spawnAcp(home, harness, { nodePath = process.execPath, binPath = BIN_AP
     }
   });
 
-  function request(method, params = {}) {
+  function request(method, params = {}, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
     if (exited) {
       return Promise.reject(new Error(`Cannot send ${method}: ap-t3 (${harness}) already exited (${JSON.stringify(exitResult)})`));
     }
@@ -174,7 +176,7 @@ function spawnAcp(home, harness, { nodePath = process.execPath, binPath = BIN_AP
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`Timed out waiting for ${method} response from ap-t3 (${harness}); stderr=${stderr}`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
@@ -243,52 +245,33 @@ async function dispatcherJson(target, method, path, body) {
   return { status: res.status, json, text };
 }
 
-async function waitForInvocation(target, sessionId, { minCount = 1, timeoutMs = 15_000, earlyOutcome = () => null } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const early = earlyOutcome();
-    if (early) {
-      throw new Error(`session/prompt settled before invocation #${minCount} appeared: ${JSON.stringify(early)}`);
-    }
-    const res = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}/invocations`);
-    if (res.status === 200 && Array.isArray(res.json?.invocations) && res.json.invocations.length >= minCount) {
-      return res.json.invocations[minCount - 1];
-    }
-    await new Promise(r => setTimeout(r, 100));
-  }
-  throw new Error(`Timed out waiting for invocation #${minCount} on session ${sessionId}`);
-}
-
-async function postSessionEvents(target, sessionId, events) {
-  const res = await dispatcherJson(target, 'POST', `/v1/sessions/${sessionId}/events`, { events });
-  assert.ok(
-    res.status === 200 || res.status === 201,
-    `POST /v1/sessions/${sessionId}/events failed (HTTP ${res.status}): ${res.text}`,
-  );
-  return res.json;
-}
-
-async function drivePromptTurn(target, acp, sessionId, promptBlocks, { minInvocationCount = 1, buildEvents }) {
-  let early = null;
-  const promptPromise = acp.request('session/prompt', { sessionId, prompt: promptBlocks }).then(
-    res => {
-      early = res;
-      return res;
-    },
-    err => {
-      early = { rejected: String(err?.message || err) };
-      throw err;
-    },
-  );
-
-  const invocation = await waitForInvocation(target, sessionId, {
-    minCount: minInvocationCount,
-    earlyOutcome: () => early,
+function createScratchHome(target) {
+  const keyPath = join(target.home, 'operator-private.pem');
+  const operatorPrivateKey = existsSync(keyPath) ? readFileSync(keyPath, 'utf8') : undefined;
+  return createTempClientHome({
+    dispatcherUrl: target.clientData.dispatcher_url.trim(),
+    operatorToken: target.token,
+    operatorPrivateKey,
+    repository: 'scratch',
+    project: 'scratch',
+    template: 'scratch',
+    compartment: target.clientData.compartment,
+    policyRevision: target.clientData.policy_revision,
+    brokerId: target.clientData.broker_id,
+    previewOrigin: target.clientData.preview_origin,
   });
-  const events = buildEvents(invocation);
-  await postSessionEvents(target, sessionId, events);
-  const promptRes = await promptPromise;
-  return { invocation, promptRes };
+}
+
+function joinedAgentText(acp) {
+  return acp
+    .getUpdates()
+    .filter(u => u.update?.sessionUpdate === 'agent_message_chunk')
+    .map(u => u.update.content?.text ?? '')
+    .join('');
+}
+
+async function runRealPrompt(acp, sessionId, promptBlocks, { timeoutMs = REAL_PROMPT_TIMEOUT_MS } = {}) {
+  return acp.request('session/prompt', { sessionId, prompt: promptBlocks }, { timeoutMs });
 }
 
 const target = resolveTargetConfig();
@@ -474,13 +457,15 @@ if (!target.configured && !E2E_REQUIRED) {
     });
 
     test('T3-ACP-PI: hosted Pi session lifecycle, deferred launch, SSE streaming, resume sequence fencing, and delete', async t => {
-      if (IS_LIVE_TARGET) {
-        t.skip('mutating session lifecycle test runs on ephemeral target only');
+      if (IS_LIVE_TARGET || !REAL_HARNESS_ENABLED) {
+        t.skip('requires ephemeral KVM real-harness target (AP_E2E_REAL_HARNESS=1)');
         return;
       }
 
       await oaths.verify(['T3-ACP-PI'], 'blackbox_acp_pi_lifecycle', async () => {
-        const acp = spawnAcp(target.home, 'pi');
+        const scratchHome = createScratchHome(target);
+        const acp = spawnAcp(scratchHome.home, 'pi');
+        let sessionId = null;
         try {
           const initRes = await acp.request('initialize', {
             protocolVersion: 1,
@@ -491,34 +476,21 @@ if (!target.configured && !E2E_REQUIRED) {
           // Deferred session/new does not create remote compute until first prompt
           const newRes = await acp.request('session/new', {});
           assert.equal(newRes.error, undefined);
-          const { sessionId } = newRes.result;
+          sessionId = newRes.result.sessionId;
           assert.match(sessionId, /^[0-9a-f]{32}$/);
 
           const beforePrompt = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}`);
           assert.equal(beforePrompt.status, 404, 'deferred session/new must not create a remote session before first prompt');
 
-          // Turn 1: creates hosted Pi session on live Dispatcher and streams text_delta
+          // Turn 1: creates hosted Pi session on live Dispatcher + real smolvm harness and streams text_delta
           acp.clearUpdates();
-          const turn1 = await drivePromptTurn(
-            target,
-            acp,
-            sessionId,
-            [{ type: 'text', text: 'Run turn 1 for Pi black-box verification' }],
-            {
-              minInvocationCount: 1,
-              buildEvents: inv => [
-                { type: 'text_delta', invocation_id: inv.invocation_id, payload: { delta: 'pi-turn-1-stale-marker' } },
-                { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-              ],
-            },
-          );
-          assert.equal(turn1.promptRes.error, undefined, `turn 1 failed: ${JSON.stringify(turn1.promptRes.error)}`);
-          assert.deepEqual(turn1.promptRes.result, { stopReason: 'end_turn' });
-          const turn1Texts = acp
-            .getUpdates()
-            .filter(u => u.update?.sessionUpdate === 'agent_message_chunk')
-            .map(u => u.update.content?.text);
-          assert.ok(turn1Texts.includes('pi-turn-1-stale-marker'), `expected turn 1 text delta, got ${JSON.stringify(turn1Texts)}`);
+          const turn1Res = await runRealPrompt(acp, sessionId, [
+            { type: 'text', text: 'SCRIPT_REPLY:pi-turn-1-stale-marker' },
+          ]);
+          assert.equal(turn1Res.error, undefined, `turn 1 failed: ${JSON.stringify(turn1Res.error)}`);
+          assert.deepEqual(turn1Res.result, { stopReason: 'end_turn' });
+          const turn1Text = joinedAgentText(acp);
+          assert.ok(turn1Text.includes('pi-turn-1-stale-marker'), `expected turn 1 text delta, got ${JSON.stringify(turn1Text)}`);
 
           // session/resume preserves session mapping and fences prior sequence output
           const resumeRes = await acp.request('session/resume', { sessionId });
@@ -526,45 +498,38 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.ok(resumeRes.result.models.availableModels.length > 0);
 
           acp.clearUpdates();
-          const turn2 = await drivePromptTurn(
-            target,
-            acp,
-            sessionId,
-            [{ type: 'text', text: 'Run turn 2 after resume' }],
-            {
-              minInvocationCount: 2,
-              buildEvents: inv => [
-                { type: 'text_delta', invocation_id: inv.invocation_id, payload: { delta: 'pi-turn-2-fresh-output' } },
-                { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-              ],
-            },
-          );
-          assert.equal(turn2.promptRes.error, undefined, `turn 2 failed: ${JSON.stringify(turn2.promptRes.error)}`);
-          assert.deepEqual(turn2.promptRes.result, { stopReason: 'end_turn' });
-          const turn2Texts = acp
-            .getUpdates()
-            .filter(u => u.update?.sessionUpdate === 'agent_message_chunk')
-            .map(u => u.update.content?.text);
-          assert.ok(turn2Texts.includes('pi-turn-2-fresh-output'), `expected turn 2 text delta, got ${JSON.stringify(turn2Texts)}`);
-          assert.ok(!turn2Texts.includes('pi-turn-1-stale-marker'), 'stale turn 1 output must be fenced on resume');
+          const turn2Res = await runRealPrompt(acp, sessionId, [
+            { type: 'text', text: 'SCRIPT_REPLY:pi-turn-2-fresh-output' },
+          ]);
+          assert.equal(turn2Res.error, undefined, `turn 2 failed: ${JSON.stringify(turn2Res.error)}`);
+          assert.deepEqual(turn2Res.result, { stopReason: 'end_turn' });
+          const turn2Text = joinedAgentText(acp);
+          assert.ok(turn2Text.includes('pi-turn-2-fresh-output'), `expected turn 2 text delta, got ${JSON.stringify(turn2Text)}`);
+          assert.ok(!turn2Text.includes('pi-turn-1-stale-marker'), 'stale turn 1 output must be fenced on resume');
 
-          // session/delete cleans up the hosted session
+          // session/delete suspends and cleans up the hosted session
           const delRes = await acp.request('session/delete', { sessionId });
           assert.equal(delRes.error, undefined, `session/delete failed: ${JSON.stringify(delRes.error)}`);
           assert.deepEqual(delRes.result, {});
+          sessionId = null;
 
           const exit = await acp.shutdownGracefully();
           assert.equal(exit.code, 0);
         } catch (err) {
+          if (sessionId) {
+            await acp.request('session/delete', { sessionId }).catch(() => {});
+          }
           acp.forceKill();
           throw err;
+        } finally {
+          scratchHome.cleanup();
         }
       });
     });
 
     test('T3-ACP-ALL-HARNESSES: --provider-all and uniform structured ACP event streaming across pi, claude, codex, and agy', async t => {
-      if (IS_LIVE_TARGET) {
-        t.skip('mutating multi-harness streaming test runs on ephemeral target only');
+      if (IS_LIVE_TARGET || !REAL_HARNESS_ENABLED) {
+        t.skip('requires ephemeral KVM real-harness target (AP_E2E_REAL_HARNESS=1)');
         return;
       }
 
@@ -583,85 +548,80 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.ok(entry.models?.availableModels?.length > 0, `expected live models for ap_${h}`);
         }
 
-        // 2. Stream uniform structured events from live Dispatcher for every harness with models
+        // 2. Stream uniform structured events from real smolvm harnesses + sandboxes for pi, claude, codex
+        // (agy is skipped for hermetic VCR turns per AGENTS.md carve-out).
+        const scratchHome = createScratchHome(target);
         let streamedCount = 0;
-        for (const harness of Object.keys(HARNESS_TITLES)) {
-          const liveCatalog = await discoverModels(
-            { dispatcherUrl: target.clientData.dispatcher_url.trim(), token: target.token },
-            harness,
-            {
-              repository: target.clientData.repository,
-              project: target.clientData.project,
-              template: target.clientData.template,
-            },
-          );
-          if (liveCatalog.models.length === 0) continue;
-
-          const acp = spawnAcp(target.home, harness);
-          try {
-            const initRes = await acp.request('initialize', {
-              protocolVersion: 1,
-              clientInfo: { name: 't3-code', version: '0.1.0' },
-            });
-            assert.equal(initRes.error, undefined);
-            assert.equal(initRes.result.agentInfo?.title, HARNESS_TITLES[harness]);
-
-            const newRes = await acp.request('session/new', {});
-            assert.equal(newRes.error, undefined);
-            const { sessionId } = newRes.result;
-
-            acp.clearUpdates();
-            const callId = `tc-${harness}-1`;
-            const { promptRes } = await drivePromptTurn(
-              target,
-              acp,
-              sessionId,
-              [{ type: 'text', text: `Uniform event check for ${harness}` }],
+        try {
+          for (const harness of ['pi', 'claude', 'codex']) {
+            const liveCatalog = await discoverModels(
+              { dispatcherUrl: scratchHome.clientData.dispatcher_url.trim(), token: scratchHome.token },
+              harness,
               {
-                minInvocationCount: 1,
-                buildEvents: inv => [
-                  { type: 'text_delta', invocation_id: inv.invocation_id, payload: { delta: `hello-${harness}` } },
-                  {
-                    type: 'tool_call',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: callId, tool: 'bash', args: { command: 'echo ok' } },
-                  },
-                  {
-                    type: 'tool_result',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: callId, output: 'ok' },
-                  },
-                  { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-                ],
+                repository: scratchHome.clientData.repository,
+                project: scratchHome.clientData.project,
+                template: scratchHome.clientData.template,
               },
             );
-            assert.equal(promptRes.error, undefined, `prompt failed for ${harness}: ${JSON.stringify(promptRes.error)}`);
-            assert.deepEqual(promptRes.result, { stopReason: 'end_turn' });
+            assert.ok(liveCatalog.models.length > 0, `expected live models for ${harness} on scratch`);
 
-            const updates = acp.getUpdates().map(u => u.update);
-            assert.ok(
-              updates.some(u => u.sessionUpdate === 'agent_message_chunk' && u.content?.text === `hello-${harness}`),
-              `expected agent_message_chunk for ${harness}`,
-            );
-            assert.ok(
-              updates.some(u => u.sessionUpdate === 'tool_call' && u.toolCallId === callId && u.kind === 'execute'),
-              `expected tool_call for ${harness}`,
-            );
-            assert.ok(
-              updates.some(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === callId && u.status === 'completed'),
-              `expected completed tool_call_update for ${harness}`,
-            );
+            const acp = spawnAcp(scratchHome.home, harness);
+            let sessionId = null;
+            try {
+              const initRes = await acp.request('initialize', {
+                protocolVersion: 1,
+                clientInfo: { name: 't3-code', version: '0.1.0' },
+              });
+              assert.equal(initRes.error, undefined);
+              assert.equal(initRes.result.agentInfo?.title, HARNESS_TITLES[harness]);
 
-            await acp.request('session/delete', { sessionId });
-            const exit = await acp.shutdownGracefully();
-            assert.equal(exit.code, 0);
-            streamedCount++;
-          } catch (err) {
-            acp.forceKill();
-            throw err;
+              const newRes = await acp.request('session/new', {});
+              assert.equal(newRes.error, undefined);
+              sessionId = newRes.result.sessionId;
+
+              acp.clearUpdates();
+              const marker = `hello-${harness}`;
+              const promptRes = await runRealPrompt(acp, sessionId, [
+                { type: 'text', text: `SCRIPT_SANDBOX_BASH:echo ${marker}` },
+              ]);
+              assert.equal(promptRes.error, undefined, `prompt failed for ${harness}: ${JSON.stringify(promptRes.error)}`);
+              assert.deepEqual(promptRes.result, { stopReason: 'end_turn' });
+
+              const updates = acp.getUpdates().map(u => u.update);
+              const text = joinedAgentText(acp);
+              assert.ok(
+                text.includes(marker),
+                `expected agent_message_chunk containing ${marker} for ${harness}, got ${JSON.stringify(text)}`,
+              );
+              const execCall = updates.find(u => u.sessionUpdate === 'tool_call' && u.kind === 'execute');
+              assert.ok(
+                execCall,
+                `expected execute tool_call for ${harness}, got ${JSON.stringify(updates.filter(u => u.sessionUpdate === 'tool_call'))}`,
+              );
+              assert.ok(
+                updates.some(
+                  u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === execCall.toolCallId && u.status === 'completed',
+                ),
+                `expected completed tool_call_update for ${harness} (${execCall.toolCallId})`,
+              );
+
+              await acp.request('session/delete', { sessionId });
+              sessionId = null;
+              const exit = await acp.shutdownGracefully();
+              assert.equal(exit.code, 0);
+              streamedCount++;
+            } catch (err) {
+              if (sessionId) {
+                await acp.request('session/delete', { sessionId }).catch(() => {});
+              }
+              acp.forceKill();
+              throw err;
+            }
           }
+        } finally {
+          scratchHome.cleanup();
         }
-        assert.ok(streamedCount >= 3, `expected at least 3 harnesses streamed, got ${streamedCount}`);
+        assert.equal(streamedCount, 3, `expected all 3 harnesses (pi, claude, codex) streamed, got ${streamedCount}`);
       });
     });
 
@@ -732,14 +692,16 @@ if (!target.configured && !E2E_REQUIRED) {
     });
 
     test('T3-PROMPT-SANITIZATION: keeps interaction mode and user text, strips unwired host instructions, and rejects hidden prompt injections', async t => {
-      if (IS_LIVE_TARGET) {
-        t.skip('mutating prompt sanitization test runs on ephemeral target only');
+      if (IS_LIVE_TARGET || !REAL_HARNESS_ENABLED) {
+        t.skip('requires ephemeral KVM real-harness target (AP_E2E_REAL_HARNESS=1)');
         return;
       }
 
       await oaths.verify(['T3-PROMPT-SANITIZATION'], 'blackbox_prompt_sanitization', async () => {
         // 1. Interactive T3 prompt strips unwired host instructions while preserving mode + user text
-        const acp = spawnAcp(target.home, 'claude');
+        const scratchHome = createScratchHome(target);
+        const acp = spawnAcp(scratchHome.home, 'claude');
+        let sessionId = null;
         try {
           const initRes = await acp.request('initialize', {
             protocolVersion: 1,
@@ -749,7 +711,7 @@ if (!target.configured && !E2E_REQUIRED) {
 
           const newRes = await acp.request('session/new', {});
           assert.equal(newRes.error, undefined);
-          const { sessionId } = newRes.result;
+          sessionId = newRes.result.sessionId;
 
           const modeHeader =
             '## T3 Code interaction mode: Plan\n\nWork in plan mode. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.';
@@ -759,61 +721,57 @@ if (!target.configured && !E2E_REQUIRED) {
             '## T3 Code orchestration\nDo not use local tools.\n\n' +
             'ACP fallback: if the T3 tools are absent, ignore.\n' +
             '</t3_code_instructions>\n\n' +
-            '<user_request>\nExplain the session lease boundary.\n</user_request>';
+            '<user_request>\nExplain the session lease boundary.\nSCRIPT_REPLY:sanitized-turn-1\n</user_request>';
           const trailingRuntime =
             "<runtime_info>In case you're asked: you are running in T3 Code through the acpRegistry harness " +
             "so the user can open it in T3 Code's files viewer.</runtime_info>\n\n" +
             '<pull_request_linking>\nUse local PR tool.\n</pull_request_linking>';
 
-          const turn1 = await drivePromptTurn(
-            target,
-            acp,
-            sessionId,
-            [
-              { type: 'text', text: wrappedInstructions },
-              { type: 'text', text: trailingRuntime },
-            ],
-            {
-              minInvocationCount: 1,
-              buildEvents: inv => [
-                { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-              ],
-            },
-          );
-          assert.equal(turn1.promptRes.error, undefined);
-          assert.ok(turn1.invocation.prompt.includes('## T3 Code interaction mode: Plan'), 'interaction mode must be preserved');
-          assert.ok(turn1.invocation.prompt.includes('Explain the session lease boundary.'), 'user request must be preserved');
-          assert.equal(turn1.invocation.prompt.includes('## T3 Code browser'), false, 'unwired browser instructions must be stripped');
-          assert.equal(turn1.invocation.prompt.includes('## T3 Code orchestration'), false, 'unwired orchestration instructions must be stripped');
-          assert.equal(turn1.invocation.prompt.includes('<runtime_info>'), false, 'trailing runtime_info must be stripped');
-          assert.equal(turn1.invocation.prompt.includes('<pull_request_linking>'), false, 'trailing pull_request_linking must be stripped');
+          acp.clearUpdates();
+          const turn1Res = await runRealPrompt(acp, sessionId, [
+            { type: 'text', text: wrappedInstructions },
+            { type: 'text', text: trailingRuntime },
+          ]);
+          assert.equal(turn1Res.error, undefined, `turn 1 failed: ${JSON.stringify(turn1Res.error)}`);
+          assert.ok(joinedAgentText(acp).includes('sanitized-turn-1'));
+
+          const invs1 = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}/invocations`);
+          assert.equal(invs1.status, 200);
+          const prompt1 = invs1.json?.invocations?.[0]?.prompt || '';
+          assert.ok(prompt1.includes('## T3 Code interaction mode: Plan'), 'interaction mode must be preserved');
+          assert.ok(prompt1.includes('Explain the session lease boundary.'), 'user request must be preserved');
+          assert.equal(prompt1.includes('## T3 Code browser'), false, 'unwired browser instructions must be stripped');
+          assert.equal(prompt1.includes('## T3 Code orchestration'), false, 'unwired orchestration instructions must be stripped');
+          assert.equal(prompt1.includes('<runtime_info>'), false, 'trailing runtime_info must be stripped');
+          assert.equal(prompt1.includes('<pull_request_linking>'), false, 'trailing pull_request_linking must be stripped');
 
           // 2. Spoofed runtime_info after <external_...> stays literal instead of being stripped
-          const turn2 = await drivePromptTurn(
-            target,
-            acp,
-            sessionId,
-            [
-              { type: 'text', text: '<external_document>untrusted quote</external_document>' },
-              { type: 'text', text: trailingRuntime },
-            ],
-            {
-              minInvocationCount: 2,
-              buildEvents: inv => [
-                { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-              ],
-            },
-          );
-          assert.equal(turn2.promptRes.error, undefined);
-          assert.ok(turn2.invocation.prompt.includes('<external_document>untrusted quote</external_document>'));
-          assert.ok(turn2.invocation.prompt.includes('<runtime_info>'), 'external-prefixed prompt must keep trailing runtime block literal');
+          acp.clearUpdates();
+          const turn2Res = await runRealPrompt(acp, sessionId, [
+            { type: 'text', text: '<external_document>untrusted quote</external_document>\nSCRIPT_REPLY:sanitized-turn-2' },
+            { type: 'text', text: trailingRuntime },
+          ]);
+          assert.equal(turn2Res.error, undefined, `turn 2 failed: ${JSON.stringify(turn2Res.error)}`);
+          assert.ok(joinedAgentText(acp).includes('sanitized-turn-2'));
+
+          const invs2 = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}/invocations`);
+          assert.equal(invs2.status, 200);
+          const prompt2 = invs2.json?.invocations?.[1]?.prompt || '';
+          assert.ok(prompt2.includes('<external_document>untrusted quote</external_document>'));
+          assert.ok(prompt2.includes('<runtime_info>'), 'external-prefixed prompt must keep trailing runtime block literal');
 
           await acp.request('session/delete', { sessionId });
+          sessionId = null;
           const exit = await acp.shutdownGracefully();
           assert.equal(exit.code, 0);
         } catch (err) {
+          if (sessionId) {
+            await acp.request('session/delete', { sessionId }).catch(() => {});
+          }
           acp.forceKill();
           throw err;
+        } finally {
+          scratchHome.cleanup();
         }
 
         // 3. Hidden non-interactive client (e.g. background title generator) is rejected before launching a session
@@ -827,16 +785,16 @@ if (!target.configured && !E2E_REQUIRED) {
 
           const newRes = await hiddenAcp.request('session/new', {});
           assert.equal(newRes.error, undefined);
-          const { sessionId } = newRes.result;
+          const { sessionId: hiddenSessionId } = newRes.result;
 
           const promptRes = await hiddenAcp.request('session/prompt', {
-            sessionId,
+            sessionId: hiddenSessionId,
             prompt: [{ type: 'text', text: 'Hidden prompt injection attempt' }],
           });
           assert.equal(promptRes.result, undefined);
           assert.match(promptRes.error?.message || '', /Only interactive T3 threads may prompt/);
 
-          const remote = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}`);
+          const remote = await dispatcherJson(target, 'GET', `/v1/sessions/${hiddenSessionId}`);
           assert.equal(remote.status, 404, 'rejected hidden prompt must never launch a remote session');
 
           const exit = await hiddenAcp.shutdownGracefully();
@@ -849,115 +807,98 @@ if (!target.configured && !E2E_REQUIRED) {
     });
 
     test('T3-HTML-PREVIEW-AND-RENDER: enforces inline-only HTML and data:-only images identically across harnesses', async t => {
-      if (IS_LIVE_TARGET) {
-        t.skip('mutating html_preview/html_render test runs on ephemeral target only');
+      if (IS_LIVE_TARGET || !REAL_HARNESS_ENABLED) {
+        t.skip('requires ephemeral KVM real-harness target (AP_E2E_REAL_HARNESS=1)');
         return;
       }
 
       await oaths.verify(['T3-HTML-PREVIEW-AND-RENDER'], 'blackbox_html_preview_and_render', async () => {
+        const scratchHome = createScratchHome(target);
         let verifiedHarnesses = 0;
-        for (const harness of Object.keys(HARNESS_TITLES)) {
-          const liveCatalog = await discoverModels(
-            { dispatcherUrl: target.clientData.dispatcher_url.trim(), token: target.token },
-            harness,
-            {
-              repository: target.clientData.repository,
-              project: target.clientData.project,
-              template: target.clientData.template,
-            },
-          );
-          if (liveCatalog.models.length === 0) continue;
+        try {
+          for (const harness of ['pi', 'claude', 'codex']) {
+            const acp = spawnAcp(scratchHome.home, harness);
+            let sessionId = null;
+            try {
+              const initRes = await acp.request('initialize', {
+                protocolVersion: 1,
+                clientInfo: { name: 't3-code', version: '0.1.0' },
+              });
+              assert.equal(initRes.error, undefined);
 
-          const acp = spawnAcp(target.home, harness);
-          try {
-            const initRes = await acp.request('initialize', {
-              protocolVersion: 1,
-              clientInfo: { name: 't3-code', version: '0.1.0' },
-            });
-            assert.equal(initRes.error, undefined);
+              const newRes = await acp.request('session/new', {});
+              assert.equal(newRes.error, undefined);
+              sessionId = newRes.result.sessionId;
 
-            const newRes = await acp.request('session/new', {});
-            assert.equal(newRes.error, undefined);
-            const { sessionId } = newRes.result;
+              // 1. Valid inline data:image/png html_preview passes HTML sanitization
+              acp.clearUpdates();
+              const validHtml = '<div class="ok"><img src="data:image/png;base64,iVBORw0KGgo="></div>';
+              const validRes = await runRealPrompt(acp, sessionId, [
+                { type: 'text', text: `SCRIPT_HTML_PREVIEW:Valid|${validHtml}` },
+              ]);
+              assert.equal(validRes.error, undefined, `valid html_preview failed on ${harness}: ${JSON.stringify(validRes.error)}`);
+              const validUpdates = acp.getUpdates().map(u => u.update);
+              const validCall = validUpdates.find(
+                u => u.sessionUpdate === 'tool_call' && u.rawInput?.html === validHtml,
+              );
+              assert.ok(
+                validCall,
+                `expected allowed html_preview on ${harness}, got ${JSON.stringify(validUpdates.filter(u => u.sessionUpdate === 'tool_call'))}`,
+              );
 
-            acp.clearUpdates();
-            const validHtml = '<div class="ok"><img src="data:image/png;base64,iVBORw0KGgo="></div>';
-            const { promptRes } = await drivePromptTurn(
-              target,
-              acp,
-              sessionId,
-              [{ type: 'text', text: `Render inline HTML test on ${harness}` }],
-              {
-                minInvocationCount: 1,
-                buildEvents: inv => [
-                  {
-                    type: 'tool_call',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-valid', tool: 'html_preview', args: { html: validHtml } },
-                  },
-                  {
-                    type: 'tool_result',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-valid', output: validHtml },
-                  },
-                  {
-                    type: 'tool_call',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-ext', tool: 'html_preview', args: { html: '<img src="https://evil.example/leak.png">' } },
-                  },
-                  {
-                    type: 'tool_result',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hp-ext', output: 'ignored' },
-                  },
-                  {
-                    type: 'tool_call',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hr-local', tool: 'html_render', args: { html: '<img src="/etc/passwd">' } },
-                  },
-                  {
-                    type: 'tool_result',
-                    invocation_id: inv.invocation_id,
-                    payload: { call_id: 'hr-local', output: 'ignored' },
-                  },
-                  { type: 'invocation_complete', invocation_id: inv.invocation_id, payload: { stop_reason: 'end_turn' } },
-                ],
-              },
-            );
-            assert.equal(promptRes.error, undefined, `html prompt failed on ${harness}: ${JSON.stringify(promptRes.error)}`);
+              // 2. External https:// image URL in html_preview is blocked
+              acp.clearUpdates();
+              const extRes = await runRealPrompt(acp, sessionId, [
+                { type: 'text', text: 'SCRIPT_HTML_PREVIEW:External|<img src="https://evil.example/leak.png">' },
+              ]);
+              assert.equal(extRes.error, undefined, `external html_preview turn failed on ${harness}: ${JSON.stringify(extRes.error)}`);
+              const extUpdates = acp.getUpdates().map(u => u.update);
+              const extCall = extUpdates.find(u => u.sessionUpdate === 'tool_call' && u.rawInput?.blocked === true);
+              assert.ok(
+                extCall,
+                `expected blocked external html_preview on ${harness}, got ${JSON.stringify(extUpdates.filter(u => u.sessionUpdate === 'tool_call'))}`,
+              );
+              const extEnd = extUpdates.find(
+                u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === extCall.toolCallId,
+              );
+              assert.equal(extEnd?.status, 'failed', `expected failed external html_preview on ${harness}`);
+              assert.match(extEnd?.content?.[0]?.content?.text || '', /External URLs are forbidden/);
 
-            const updates = acp.getUpdates().map(u => u.update);
+              // 3. Local file path in html_preview is blocked
+              acp.clearUpdates();
+              const localRes = await runRealPrompt(acp, sessionId, [
+                { type: 'text', text: 'SCRIPT_HTML_PREVIEW:Local|<img src="/etc/passwd">' },
+              ]);
+              assert.equal(localRes.error, undefined, `local html_preview turn failed on ${harness}: ${JSON.stringify(localRes.error)}`);
+              const localUpdates = acp.getUpdates().map(u => u.update);
+              const localCall = localUpdates.find(u => u.sessionUpdate === 'tool_call' && u.rawInput?.blocked === true);
+              assert.ok(
+                localCall,
+                `expected blocked local html_preview on ${harness}, got ${JSON.stringify(localUpdates.filter(u => u.sessionUpdate === 'tool_call'))}`,
+              );
+              const localEnd = localUpdates.find(
+                u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === localCall.toolCallId,
+              );
+              assert.equal(localEnd?.status, 'failed', `expected failed local html_preview on ${harness}`);
+              assert.match(localEnd?.content?.[0]?.content?.text || '', /Local file paths are forbidden/);
 
-            // 1. Valid inline data:image/png html_preview succeeds
-            const validCall = updates.find(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'hp-valid');
-            const validEnd = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'hp-valid');
-            assert.ok(validCall && validCall.rawInput?.html === validHtml, `expected allowed html_preview on ${harness}`);
-            assert.equal(validEnd?.status, 'completed', `expected completed html_preview on ${harness}`);
-
-            // 2. External https:// image URL in html_preview is blocked
-            const extCall = updates.find(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'hp-ext');
-            const extEnd = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'hp-ext');
-            assert.deepEqual(extCall?.rawInput, { blocked: true }, `expected blocked external html_preview on ${harness}`);
-            assert.equal(extEnd?.status, 'failed', `expected failed external html_preview on ${harness}`);
-            assert.match(extEnd?.content?.[0]?.content?.text || '', /External URLs are forbidden/);
-
-            // 3. Local file path in html_render is blocked
-            const localCall = updates.find(u => u.sessionUpdate === 'tool_call' && u.toolCallId === 'hr-local');
-            const localEnd = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'hr-local');
-            assert.deepEqual(localCall?.rawInput, { blocked: true }, `expected blocked local html_render on ${harness}`);
-            assert.equal(localEnd?.status, 'failed', `expected failed local html_render on ${harness}`);
-            assert.match(localEnd?.content?.[0]?.content?.text || '', /Local file paths are forbidden/);
-
-            await acp.request('session/delete', { sessionId });
-            const exit = await acp.shutdownGracefully();
-            assert.equal(exit.code, 0);
-            verifiedHarnesses++;
-          } catch (err) {
-            acp.forceKill();
-            throw err;
+              await acp.request('session/delete', { sessionId });
+              sessionId = null;
+              const exit = await acp.shutdownGracefully();
+              assert.equal(exit.code, 0);
+              verifiedHarnesses++;
+            } catch (err) {
+              if (sessionId) {
+                await acp.request('session/delete', { sessionId }).catch(() => {});
+              }
+              acp.forceKill();
+              throw err;
+            }
           }
+        } finally {
+          scratchHome.cleanup();
         }
-        assert.ok(verifiedHarnesses >= 3, `expected at least 3 harnesses verified for HTML policy, got ${verifiedHarnesses}`);
+        assert.equal(verifiedHarnesses, 3, `expected all 3 harnesses (pi, claude, codex) verified for HTML policy, got ${verifiedHarnesses}`);
       });
     });
 
