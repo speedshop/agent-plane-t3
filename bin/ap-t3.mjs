@@ -553,6 +553,7 @@ async function invoke(method, params) {
       const sessionId = randomBytes(16).toString('hex');
       sessions.set(sessionId, {
         mode: 'dispatcher',
+        dispatcherSessionId: sessionId,
         created: false,
         hasCompletedTurn: false,
         authError,
@@ -592,6 +593,7 @@ async function invoke(method, params) {
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
       sessions.set(sessionId, {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
+        dispatcherSessionId: sessionId,
         created: true,
         hasCompletedTurn: true,
         modelId: defaultEntry?.modelId,
@@ -680,9 +682,9 @@ async function invoke(method, params) {
         session.active.cancel.abort();
         await session.active.result.catch(() => {});
       }
-      if (session.mode === 'dispatcher' && session.created !== false && !session.hasCompletedTurn) {
+      if (session.mode === 'dispatcher' && session.created !== false) {
         const target = session.target ?? defaultTarget;
-        await deleteSession(dispatcherConfig, sessionId, {
+        await deleteSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
           harnessId: session.harnessId,
           project: target.project,
           repository: target.repository,
@@ -697,7 +699,7 @@ async function invoke(method, params) {
       if (session.mode === 'dispatcher') {
         if (session.created !== false) {
           const target = session.target ?? defaultTarget;
-          await deleteSession(dispatcherConfig, sessionId, {
+          await deleteSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
             harnessId: session.harnessId,
             project: target.project,
             repository: target.repository,
@@ -734,12 +736,12 @@ async function invoke(method, params) {
         }
         const { message, attachments } = extractPromptAndAttachments(blocks, true);
         result = (async () => {
-          let effectiveSessionId = sessionId;
+          let effectiveSessionId = session.dispatcherSessionId ?? sessionId;
           let createdSession = null;
           if (session.created === false) {
             const target = session.target ?? defaultTarget;
             const created = await createSession(dispatcherConfig, {
-              sessionId,
+              sessionId: effectiveSessionId,
               project: target.project,
               repository: target.repository,
               template: target.template,
@@ -752,6 +754,7 @@ async function invoke(method, params) {
             });
             validateId(created.session_id);
             effectiveSessionId = created.session_id;
+            session.dispatcherSessionId = effectiveSessionId;
             createdSession = created;
             session.created = true;
             session.harnessId = created.harness_id;
@@ -792,6 +795,8 @@ async function invoke(method, params) {
               }).catch(() => {});
               session.created = false;
               session.harnessId = null;
+              session.dispatcherSessionId = randomBytes(16).toString('hex');
+              session.cursor = { lastSequence: 0 };
             }
             throw err;
           }
