@@ -421,32 +421,18 @@ class T3CodeE2ETest(unittest.TestCase):
         self.assertNotIn("Set a valid preview_origin", body)
         self.assertNotIn("Failed to open acpRegistry provider session", body)
 
-    def test_04_unauthorized_repo_renders_clear_refusal_in_t3_ui(self):
-        """BUG-015: Unauthorized repo shows clean Agent Plane refusal instead of opaque session error."""
-        self._add_local_project(self.unauth_project_dir)
-        self._submit_prompt("Confirm unauthorized repository refusal in T3 UI")
-        body = self._wait_for_body_text(
-            f"Repository '{self.unauth_repo}' is not authorized in Agent Plane",
-            timeout_sec=20.0,
-        )
-        self.assertNotIn("Failed to open acpRegistry provider session", body)
-        self.assertNotIn("BrokerClient::", body)
-
-    def test_05_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
+    def test_04_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
         """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply, sandbox bash, html_preview, and Usage."""
         if REAL_HARNESS_ENABLED:
-            # Start a fresh thread in the authorized synced project (`scratch`) and run real turns.
-            self.page.locator("button[aria-label='Projects']").first.click()
-            self.page.get_by_text(self.primary_project_dir.name, exact=False).first.click()
-            self.page.locator("button[aria-label='New thread']").first.click()
-
+            # Reuse the active authorized `scratch` thread opened in test_02 (after read-only /preview in test_03).
+            # Every assertion waits for output that does NOT appear in the user prompt text itself.
             # 1. Streamed text completion through real smolvm harness + model-gateway + Broker.
-            self._submit_prompt("Reply with exact token REAL_T3_E2E_OK")
-            self._wait_for_body_text("REAL_T3_E2E_OK", timeout_sec=120.0)
+            self._submit_prompt("SCRIPT_ECHO_MODEL")
+            self._wait_for_body_text("SCRIPTED_MODEL:", timeout_sec=120.0)
 
-            # 2. Real on-demand smolvm sandbox bash execution visible in T3 thread UI.
-            self._submit_prompt("SCRIPT_SANDBOX_BASH:echo T3_REAL_SBX_OK")
-            self._wait_for_body_text("T3_REAL_SBX_OK", timeout_sec=180.0)
+            # 2. Real on-demand smolvm sandbox bash execution (evaluates arithmetic inside microVM).
+            self._submit_prompt("SCRIPT_SANDBOX_BASH:printf 'T3_SBX_%s\\n' $((21 + 21))")
+            self._wait_for_body_text("T3_SBX_42", timeout_sec=180.0)
 
             # 3. Real html_preview through real mcp-gateway -> Dispatcher /mcp/t3 -> ap-t3 -> real T3 local MCP server.
             self._submit_prompt(
@@ -475,6 +461,18 @@ class T3CodeE2ETest(unittest.TestCase):
                 usage_body,
                 f"BUG-012 regression: Usage -> Tokens stayed empty after real turn:\n{usage_body[:2000]}",
             )
+
+    def test_05_unauthorized_repo_renders_clear_refusal_in_t3_ui(self):
+        """BUG-015: Unauthorized repo shows clean Agent Plane refusal instead of opaque session error."""
+        self.page.goto(f"{self.base_url}/", wait_until="networkidle")
+        self._add_local_project(self.unauth_project_dir)
+        self._submit_prompt("Confirm unauthorized repository refusal in T3 UI")
+        body = self._wait_for_body_text(
+            f"Repository '{self.unauth_repo}' is not authorized in Agent Plane",
+            timeout_sec=20.0,
+        )
+        self.assertNotIn("Failed to open acpRegistry provider session", body)
+        self.assertNotIn("BrokerClient::", body)
 
 
 if __name__ == "__main__":

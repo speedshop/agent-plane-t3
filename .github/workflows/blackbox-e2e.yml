@@ -74,11 +74,12 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Enable nested /dev/kvm access
+      - name: Enable nested /dev/kvm access and T3 browser userns
         run: |
           ls -la /dev/kvm
           sudo chmod 666 /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Cache smolvm 1.41.0 tarball
         id: cache-smolvm
