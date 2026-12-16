@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, linkSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, linkSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,19 +16,11 @@ try {
   const root = join(stage, 'agent-plane-t3');
   mkdirSync(join(root, 'bin'), { recursive: true });
   mkdirSync(join(root, 'lib'));
-  for (const path of [
-    'bin/ap-t3.mjs',
-    'lib/dispatcher.mjs',
-    'lib/errors.mjs',
-    'lib/html_sanitize.mjs',
-    'lib/pi.mjs',
-    'lib/preview.mjs',
-    'lib/sync.mjs',
-    'lib/t3_mcp_proxy.mjs',
-    'lib/wire.mjs',
-    'package.json',
-    'README.md',
-  ]) {
+  const libFiles = readdirSync(join(source, 'lib'))
+    .filter((f) => f.endsWith('.mjs'))
+    .sort()
+    .map((f) => `lib/${f}`);
+  for (const path of ['bin/ap-t3.mjs', ...libFiles, 'package.json', 'README.md']) {
     copyFileSync(join(source, path), join(root, path));
   }
   copyFileSync(process.execPath, join(root, 'bin/node'));
