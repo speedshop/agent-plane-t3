@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Runner for the pinned real T3 Code Playwright E2E suite (ADR 0001).
+// Runner for the pinned real T3 Code Playwright E2E suite (zero fake peers).
 //
 // Target configuration (same target-agnostic env vars as test/blackbox_t3.test.mjs):
 //   AP_CLIENT_HOME=/path/to/ap-home  (or AP_DISPATCHER_URL + AP_OPERATOR_TOKEN)

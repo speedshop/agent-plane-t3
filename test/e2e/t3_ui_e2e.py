@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real T3 Code Playwright E2E suite (ADR 0001: zero fake peers).
+"""Real T3 Code Playwright E2E suite (zero fake peers).
 
 Drives a pinned real T3 Code server (`t3 serve --mode web`) in headless Chromium
 via Playwright, wired to real `ap-t3` (`--install`, `--sync-projects`, ACP) and

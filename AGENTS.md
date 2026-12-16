@@ -4,7 +4,7 @@
 
 ## Testing
 
-Follow `agent-plane`'s canonical testing architecture (`docs/adr/0001-testing-architecture.md` in `speedshop/agent-plane`).
+Follow `agent-plane`'s testing architecture in `speedshop/agent-plane`'s `AGENTS.md`.
 
 - **Two tiers owned here:**
   - **E2E (`test/e2e/`):** Drive a pinned real `T3 Code` server (`t3 serve --mode web`) with Playwright → real `ap-t3` (`--install`, `--sync-projects`, ACP) → real `agent-plane` stack (Control Plane + `ap-runtime` + real `claude`/`pi`/`codex` harnesses + `smolvm` sandboxes + Outside-World VCR/scripted inference). Assert only on what a T3 user observes in the browser UI.
