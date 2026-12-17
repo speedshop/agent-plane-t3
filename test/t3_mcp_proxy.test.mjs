@@ -180,6 +180,29 @@ describe('presentBackendError and deriveThreadTitle', () => {
     assert.equal(deriveThreadTitle(crossHarnessHandoff), null);
   });
 
+  test('SWARM4-011: deriveThreadTitle strips [File: ...; ref=...] chips and attached file blocks', () => {
+    const attachedPrompt = [
+      '## T3 Code interaction mode: Default',
+      '',
+      'Prefer making reasonable assumptions and carrying out the user\'s request. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.',
+      '',
+      '[File: qa_unsupported.exe; ref=file_87c7a995] [File: qa_sample.py; ref=file_306332e3] [File: qa_sample.pdf; ref=file_50d75831] [QA] Read the two attached files (qa_sample.py and qa_sample.pdf). Report the exact integer.',
+      '',
+      '<t3_context version="1">',
+      '<context kind="file" id="file_306332e3">',
+      'name: qa_sample.py',
+      '</context>',
+      '</t3_context>',
+      '',
+      '<attached_file name="qa_sample.py" encoding="utf-8">',
+      '<content>def magic_number(): return 424242</content>',
+      '</attached_file>',
+    ].join('\n');
+    const title = deriveThreadTitle(attachedPrompt);
+    assert.ok(title && !title.includes('[File:'), `expected clean title without [File: prefix, got ${JSON.stringify(title)}`);
+    assert.match(title, /^\[QA\] Read the two attached files/);
+  });
+
   test('P3-BUG-008: T3McpProxy coerces stringified integer height on html_render and width on html_preview', () => {
     const proxy = new T3McpProxy({ endpoint: 'http://127.0.0.1:9999/mcp', token: 'tok' });
     const renderArgs = proxy.sanitizeArguments('html_render', {

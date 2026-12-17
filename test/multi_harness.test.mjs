@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -309,7 +310,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
   return { dispatcherUrl, requests, token: expectedToken };
 }
 
-async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-op-token', staticModels } = {}) {
+async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-op-token', staticModels, env } = {}) {
   const home = mkdtempSync(join(tmpdir(), `ap-t3-${harness}-`));
   const clientJson = { repository: 'owner/repo' };
   if (dispatcherUrl) clientJson.dispatcher_url = dispatcherUrl;
@@ -320,7 +321,7 @@ async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-o
   const proc = spawn(
     process.execPath,
     [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', harness],
-    { stdio: ['pipe', 'pipe', 'pipe'], cwd: home },
+    { stdio: ['pipe', 'pipe', 'pipe'], cwd: home, env: env ? { ...process.env, ...env } : process.env },
   );
   let stderr = '';
   proc.stderr.on('data', chunk => { stderr += chunk; });
@@ -719,4 +720,146 @@ test('P6-BUG-006: unreachable dispatcher surfaces connectivity error instead of 
   assert.match(resp.error.message, /Cannot reach Agent Plane dispatcher/);
   assert.match(resp.error.message, new RegExp(`127\\.0\\.0\\.1:${port}`));
   assert.doesNotMatch(resp.error.message, /Model is required/);
+});
+
+test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, binary, oversized) inline safely and reject path escapes', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'http' });
+  const t3Home = mkdtempSync(join(tmpdir(), 'ap-t3-home-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'ap-t3-outside-'));
+  t.after(() => {
+    rmSync(t3Home, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const attachDir = join(t3Home, 'userdata', 'attachments');
+  mkdirSync(attachDir, { recursive: true });
+
+  const pyPath = join(attachDir, 'att-py.py');
+  writeFileSync(pyPath, 'def magic_number():\n    return 424242\n');
+
+  // Uncompressed minimal PDF
+  const pdfPath = join(attachDir, 'att-pdf.pdf');
+  writeFileSync(
+    pdfPath,
+    '%PDF-1.4\n1 0 obj << /Length 44 >> stream\nBT /F1 12 Tf 72 720 Td (PDF_MAGIC_98765) Tj ET\nendstream endobj\n%%EOF\n',
+  );
+
+  // FlateDecode compressed PDF
+  const compressedPdfPath = join(attachDir, 'att-zpdf.pdf');
+  const streamBytes = deflateSync(Buffer.from('BT /F1 12 Tf 72 720 Td [(FLATE_) -20 (PDF_555)] TJ ET', 'utf8'));
+  writeFileSync(
+    compressedPdfPath,
+    Buffer.concat([
+      Buffer.from(`%PDF-1.4\n1 0 obj << /Filter /FlateDecode /Length ${streamBytes.length} >>\nstream\n`),
+      streamBytes,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n'),
+    ]),
+  );
+
+  // Small binary file
+  const binPath = join(attachDir, 'att-bin.bin');
+  const binBytes = Buffer.from([0x4d, 0x5a, 0x00, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef]);
+  writeFileSync(binPath, binBytes);
+
+  // Oversized binary file (> 192 KiB)
+  const hugePath = join(attachDir, 'att-huge.bin');
+  writeFileSync(hugePath, Buffer.alloc(210 * 1024, 0x00));
+
+  // Secret outside attachments dir + symlink inside attachments dir pointing outside
+  const secretPath = join(outsideDir, 'secret.txt');
+  writeFileSync(secretPath, 'TOP_SECRET_LEAK_TOKEN');
+  const symlinkPath = join(attachDir, 'escape.txt');
+  symlinkSync(secretPath, symlinkPath);
+
+  const { send, next } = await spawnClient(t, {
+    harness: 'claude',
+    dispatcherUrl: disp.dispatcherUrl,
+    env: { T3CODE_HOME: t3Home },
+  });
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  const promptText = [
+    '[File: qa_sample.py; ref=file_1] [File: qa_sample.pdf; ref=file_2] [File: compressed.pdf; ref=file_3] [File: tiny.bin; ref=file_4] [File: huge.bin; ref=file_5] Read these files.',
+    '',
+    '<t3_context version="1">',
+    '<context kind="file" id="file_1">',
+    'name: qa_sample.py',
+    'mimeType: text/x-python-script',
+    'sizeBytes: 38',
+    'attachmentId: att-py',
+    '</context>',
+    '<context kind="file" id="file_2">',
+    'name: qa_sample.pdf',
+    'mimeType: application/pdf',
+    'sizeBytes: 120',
+    'attachmentId: att-pdf',
+    '</context>',
+    '<context kind="file" id="file_3">',
+    'name: compressed.pdf',
+    'mimeType: application/pdf',
+    'sizeBytes: 200',
+    'attachmentId: att-zpdf',
+    '</context>',
+    '<context kind="file" id="file_4">',
+    'name: tiny.bin',
+    'mimeType: application/octet-stream',
+    'sizeBytes: 9',
+    'attachmentId: att-bin',
+    '</context>',
+    '<context kind="file" id="file_5">',
+    'name: huge.bin',
+    'mimeType: application/octet-stream',
+    'sizeBytes: 215040',
+    'attachmentId: att-huge',
+    '</context>',
+    '</t3_context>',
+    '',
+    `[Attached file "qa_sample.py" is saved at: ${pyPath}]`,
+    '',
+    `[Attached file "qa_sample.pdf" is saved at: ${pdfPath}]`,
+    '',
+    `[Attached file "compressed.pdf" is saved at: ${compressedPdfPath}]`,
+    '',
+    `[Attached file "tiny.bin" is saved at: ${binPath}]`,
+    '',
+    `[Attached file "huge.bin" is saved at: ${hugePath}]`,
+    '',
+    `[Attached file "escape.txt" is saved at: ${symlinkPath}]`,
+    '',
+    `[Attached file "secret.txt" is saved at: ${secretPath}]`,
+  ].join('\n');
+
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: promptText }] });
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+  }
+
+  const invReq = disp.requests.find(r => r.method === 'POST' && r.path.endsWith('/invocations'));
+  assert.ok(invReq, 'expected POST /invocations');
+  const sentPrompt = invReq.body.prompt;
+
+  // Unreachable host paths for valid attachments must be replaced, not forwarded
+  assert.doesNotMatch(sentPrompt, new RegExp(pyPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(sentPrompt, new RegExp(pdfPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(sentPrompt, new RegExp(compressedPdfPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(sentPrompt, new RegExp(binPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(sentPrompt, new RegExp(hugePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // .py text content is inlined
+  assert.match(sentPrompt, /def magic_number\(\):\n    return 424242/);
+  // Uncompressed + FlateDecode PDFs have extracted text inlined
+  assert.match(sentPrompt, /PDF_MAGIC_98765/);
+  assert.match(sentPrompt, /FLATE_PDF_555/);
+  // Small binary is base64-encoded (not raw NUL bytes)
+  assert.match(sentPrompt, new RegExp(binBytes.toString('base64').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  // Oversized binary is rejected cleanly with status="too_large"
+  assert.match(sentPrompt, /name="huge\.bin"[^>]*status="too_large"/);
+  // Security poka-yoke: neither symlink escape nor outside path is ever read
+  assert.doesNotMatch(sentPrompt, /TOP_SECRET_LEAK_TOKEN/);
 });
