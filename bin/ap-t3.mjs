@@ -9,6 +9,8 @@ import {
   createSession,
   deleteSession,
   discoverModels,
+  forkSession,
+  handoffSession,
   promptDispatcher,
   readOperatorPrivateKey,
   readOperatorToken,
@@ -21,6 +23,14 @@ import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { installProviderSettings, parseGitRemoteFromCwd, syncProjects } from '../lib/sync.mjs';
 import { T3McpProxy } from '../lib/t3_mcp_proxy.mjs';
+import {
+  extractT3ThreadId,
+  lookupThreadSession,
+  parseContextHandoffPrompt,
+  recordThreadSession,
+  removeThreadSession,
+  resolveThreadRegistryPath,
+} from '../lib/thread_registry.mjs';
 import { ProtocolError, records } from '../lib/wire.mjs';
 
 const HARNESSES = {
@@ -296,14 +306,15 @@ if (!hasDispatcher && catalog.models.length === 0) {
 
 const sessions = new Map();
 const disconnect = new AbortController();
+const threadRegistryPath = resolveThreadRegistryPath(home, process.env);
 let initialized = false;
 let interactive = false;
 
-async function refreshCatalog(target = defaultTarget) {
-  if (!dispatcherConfig) return catalog;
+async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
+  if (!dispatcherConfig) return targetHarness === harness ? catalog : staticModelsFor(models, targetHarness);
   try {
-    const live = await discoverModels(dispatcherConfig, harness, target);
-    if (target === defaultTarget && live.models.length > 0) {
+    const live = await discoverModels(dispatcherConfig, targetHarness, target);
+    if (target === defaultTarget && targetHarness === harness && live.models.length > 0) {
       catalog = live;
     }
     return live;
@@ -311,7 +322,8 @@ async function refreshCatalog(target = defaultTarget) {
     if (err instanceof ProtocolError && (err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 422)) {
       throw err;
     }
-    if (catalog.models.length === 0) {
+    const fallback = targetHarness === harness ? catalog : staticModelsFor(models, targetHarness);
+    if (fallback.models.length === 0) {
       const detail = err?.cause?.code || err?.code || err?.message || 'unreachable';
       throw new ProtocolError(
         `Cannot reach Agent Plane dispatcher at ${dispatcherConfig.dispatcherUrl}: ${detail}`,
@@ -319,8 +331,8 @@ async function refreshCatalog(target = defaultTarget) {
       );
     }
     // Keep last known catalog or static fallback when Dispatcher is unreachable.
+    return fallback;
   }
-  return catalog;
 }
 
 function buildSetup(currentCatalog, currentModelId, currentThinkingLevel) {
@@ -359,13 +371,19 @@ function buildSetup(currentCatalog, currentModelId, currentThinkingLevel) {
   };
 }
 
-async function validateSelection(modelId, thinkingLevel, target = defaultTarget, currentCatalog = catalog) {
+async function validateSelection(
+  modelId,
+  thinkingLevel,
+  target = defaultTarget,
+  currentCatalog = catalog,
+  targetHarness = harness,
+) {
   if (typeof modelId !== 'string' || !modelId.trim()) {
     throw new ProtocolError('Model is required', -32602);
   }
   if (dispatcherConfig) {
     return validateModelSelection(dispatcherConfig, {
-      harness,
+      harness: targetHarness,
       model: modelId,
       thinkingLevel,
       repository: target.repository,
@@ -524,7 +542,7 @@ async function invoke(method, params) {
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
       agentCapabilities: {
         promptCapabilities: { image: hasDispatcher },
-        sessionCapabilities: { resume: {}, close: {}, delete: {} },
+        sessionCapabilities: { resume: {}, close: {}, delete: {}, ...(hasDispatcher ? { fork: {} } : {}) },
       },
       authMethods: [],
     };
@@ -559,6 +577,10 @@ async function invoke(method, params) {
         compartment: validated?.compartment ?? sessionCatalog.compartment,
         policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision,
       };
+      const rawForkFrom = optionalNonEmptyString(
+        params.forkFromSessionId ?? params.fork_from_session_id ?? params._meta?.forkFromSessionId,
+      );
+      if (rawForkFrom) validateId(rawForkFrom);
       const sessionId = randomBytes(16).toString('hex');
       sessions.set(sessionId, {
         mode: 'dispatcher',
@@ -566,7 +588,12 @@ async function invoke(method, params) {
         created: false,
         hasCompletedTurn: false,
         authError,
+        harness,
         harnessId: null,
+        sandboxId: null,
+        sandboxEndpointId: null,
+        forkFromSessionId: rawForkFrom ?? null,
+        t3ThreadId: extractT3ThreadId(params),
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
         target: resolvedTarget,
@@ -596,15 +623,22 @@ async function invoke(method, params) {
   validateId(sessionId);
   if (method === 'session/resume') {
     const existing = sessions.get(sessionId);
+    const sessionHarness = existing?.harness ?? harness;
     const target = existing?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
-    const sessionCatalog = await refreshCatalog(target);
+    const sessionCatalog = await refreshCatalog(target, sessionHarness);
+    const incomingThreadId = extractT3ThreadId(params);
     if (!existing) {
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
-      sessions.set(sessionId, {
+      const resumedSession = {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
         dispatcherSessionId: sessionId,
         created: true,
         hasCompletedTurn: true,
+        harness: sessionHarness,
+        harnessId: null,
+        sandboxId: null,
+        sandboxEndpointId: null,
+        t3ThreadId: incomingThreadId,
         modelId: defaultEntry?.modelId,
         thinkingLevel: defaultEntry?.defaultThinkingLevel,
         target: {
@@ -617,19 +651,128 @@ async function invoke(method, params) {
         cursor: { lastSequence: 0 },
         t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
         titleEmitted: true,
-      });
-    } else if (!existing.t3McpProxy) {
-      existing.t3McpProxy = T3McpProxy.fromAcpParams(params, process.env);
+      };
+      sessions.set(sessionId, resumedSession);
+      if (dispatcherConfig && incomingThreadId) {
+        recordThreadSession(threadRegistryPath, incomingThreadId, {
+          dispatcherSessionId: sessionId,
+          harness: sessionHarness,
+          harnessId: null,
+          target: resumedSession.target,
+        });
+      }
+    } else {
+      if (!existing.t3McpProxy) {
+        existing.t3McpProxy = T3McpProxy.fromAcpParams(params, process.env);
+      }
+      if (incomingThreadId && !existing.t3ThreadId) {
+        existing.t3ThreadId = incomingThreadId;
+        if (existing.mode === 'dispatcher' && existing.created !== false) {
+          recordThreadSession(threadRegistryPath, incomingThreadId, {
+            dispatcherSessionId: existing.dispatcherSessionId ?? sessionId,
+            harness: existing.harness ?? harness,
+            harnessId: existing.harnessId ?? null,
+            target: existing.target ?? target,
+          });
+        }
+      }
     }
     const resumed = sessions.get(sessionId);
     return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
+  }
+  if (method === 'session/fork') {
+    if (!dispatcherConfig) {
+      throw new ProtocolError('Session forking requires Agent Plane Dispatcher mode', -32601);
+    }
+    const source = sessions.get(sessionId);
+    const sourceDispatcherSessionId = source?.dispatcherSessionId ?? sessionId;
+    const target = source?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
+    const targetHarness = optionalNonEmptyString(params.harness) ?? source?.harness ?? harness;
+    if (!Object.hasOwn(HARNESSES, targetHarness)) {
+      throw new ProtocolError(`Unsupported harness '${targetHarness}'`, -32602);
+    }
+    const sessionCatalog = await refreshCatalog(target, targetHarness);
+    const requestedModel =
+      params.modelId ??
+      params.model ??
+      (targetHarness === source?.harness ? source?.modelId : undefined) ??
+      sessionCatalog.defaultModelId;
+    const selectedEntry = sessionCatalog.models.find(m => m.modelId === requestedModel);
+    const requestedThinking =
+      params.thinkingLevel ??
+      params.thinking_level ??
+      (targetHarness === source?.harness && requestedModel === source?.modelId ? source?.thinkingLevel : undefined) ??
+      selectedEntry?.defaultThinkingLevel;
+    const validated = await validateSelection(
+      requestedModel,
+      requestedThinking,
+      target,
+      sessionCatalog,
+      targetHarness,
+    );
+    const resolvedTarget = {
+      project: validated?.project ?? sessionCatalog.project ?? target.project,
+      repository: target.repository,
+      template: target.template,
+      compartment: validated?.compartment ?? sessionCatalog.compartment ?? target.compartment,
+      policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision ?? target.policyRevision,
+    };
+    const forked = await forkSession(dispatcherConfig, sourceDispatcherSessionId, {
+      harness: targetHarness,
+      model: requestedModel,
+      thinkingLevel: requestedThinking,
+      repository: resolvedTarget.repository,
+      project: resolvedTarget.project,
+      template: resolvedTarget.template,
+    });
+    validateId(forked.session_id);
+    const forkedHarness = forked.harness ?? targetHarness;
+    const forkedThreadId = extractT3ThreadId(params);
+    sessions.set(forked.session_id, {
+      mode: 'dispatcher',
+      dispatcherSessionId: forked.session_id,
+      forkedFromSessionId: forked.forked_from_session_id ?? sourceDispatcherSessionId,
+      created: true,
+      hasCompletedTurn: false,
+      authError: null,
+      harness: forkedHarness,
+      harnessId: forked.harness_id ?? null,
+      sandboxId: null,
+      sandboxEndpointId: forked.sandbox_endpoint_id ?? null,
+      t3ThreadId: forkedThreadId,
+      modelId: requestedModel,
+      thinkingLevel: requestedThinking,
+      target: resolvedTarget,
+      cursor: { lastSequence: 0 },
+      // Fresh thread-scoped proxy only — never inherit parent thread's T3 MCP credentials or grants.
+      t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
+      titleEmitted: false,
+    });
+    if (forkedThreadId) {
+      recordThreadSession(threadRegistryPath, forkedThreadId, {
+        dispatcherSessionId: forked.session_id,
+        harness: forkedHarness,
+        harnessId: forked.harness_id ?? null,
+        target: resolvedTarget,
+      });
+    }
+    return {
+      ...buildSetup(sessionCatalog, requestedModel, requestedThinking),
+      sessionId: forked.session_id,
+      forkedFromSessionId: forked.forked_from_session_id ?? sourceDispatcherSessionId,
+      harness: forkedHarness,
+      harnessId: forked.harness_id ?? null,
+      sandboxEndpointId: forked.sandbox_endpoint_id ?? null,
+      seededEntries: forked.seeded_entries ?? 0,
+    };
   }
   const session = sessions.get(sessionId);
   if (!session) throw new ProtocolError('Open the session first');
   switch (method) {
     case 'session/set_model': {
       const target = session.target ?? defaultTarget;
-      const sessionCatalog = await refreshCatalog(target);
+      const sessionHarness = session.harness ?? harness;
+      const sessionCatalog = await refreshCatalog(target, sessionHarness);
       const nextModel = params.modelId;
       if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
         throw new ProtocolError(
@@ -644,14 +787,15 @@ async function invoke(method, params) {
       } else if (entry && entry.thinkingLevels.length === 0) {
         nextThinking = undefined;
       }
-      await validateSelection(nextModel, nextThinking, target, sessionCatalog);
+      await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
       session.modelId = nextModel;
       session.thinkingLevel = nextThinking;
       return {};
     }
     case 'session/set_config_option': {
       const target = session.target ?? defaultTarget;
-      const sessionCatalog = await refreshCatalog(target);
+      const sessionHarness = session.harness ?? harness;
+      const sessionCatalog = await refreshCatalog(target, sessionHarness);
       if (params.configId === 'model') {
         const nextModel = params.value;
         if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
@@ -667,7 +811,7 @@ async function invoke(method, params) {
         } else if (entry && entry.thinkingLevels.length === 0) {
           nextThinking = undefined;
         }
-        await validateSelection(nextModel, nextThinking, target, sessionCatalog);
+        await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
         session.modelId = nextModel;
         session.thinkingLevel = nextThinking;
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
@@ -677,11 +821,80 @@ async function invoke(method, params) {
         if (typeof nextThinking !== 'string' || !nextThinking.trim()) {
           throw new ProtocolError('Unsupported option');
         }
-        await validateSelection(session.modelId, nextThinking, target, sessionCatalog);
+        await validateSelection(session.modelId, nextThinking, target, sessionCatalog, sessionHarness);
         session.thinkingLevel = nextThinking;
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       throw new ProtocolError('Unsupported option');
+    }
+    case 'session/handoff': {
+      if (session.mode !== 'dispatcher' || !dispatcherConfig) {
+        throw new ProtocolError('In-place harness handoff requires Agent Plane Dispatcher mode', -32601);
+      }
+      if (session.active) throw new ProtocolError('Session is busy');
+      const targetHarness = optionalNonEmptyString(
+        params.targetHarness ?? params.target_harness ?? params.harness,
+      );
+      if (!targetHarness || !Object.hasOwn(HARNESSES, targetHarness)) {
+        throw new ProtocolError(`Unsupported target harness '${targetHarness ?? ''}'`, -32602);
+      }
+      const target = session.target ?? defaultTarget;
+      const previousHarness = session.harness ?? harness;
+      const nextCatalog = await refreshCatalog(target, targetHarness);
+      const nextModel = params.modelId ?? params.model ?? nextCatalog.defaultModelId;
+      const selectedEntry = nextCatalog.models.find(m => m.modelId === nextModel);
+      const nextThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
+      await validateSelection(nextModel, nextThinking, target, nextCatalog, targetHarness);
+
+      if (session.created === false) {
+        session.harness = targetHarness;
+        session.modelId = nextModel;
+        session.thinkingLevel = nextThinking;
+        return {
+          ...buildSetup(nextCatalog, session.modelId, session.thinkingLevel),
+          sessionId,
+          harness: targetHarness,
+          previousHarness,
+        };
+      }
+
+      const handedOff = await handoffSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
+        targetHarness,
+        model: nextModel,
+        thinkingLevel: nextThinking,
+        confirmBrokerClosure: params.confirmBrokerClosure ?? params.confirm_broker_closure,
+        repository: target.repository,
+        project: target.project,
+        template: target.template,
+      });
+      session.dispatcherSessionId = handedOff.session_id ?? session.dispatcherSessionId ?? sessionId;
+      session.harness = handedOff.harness ?? targetHarness;
+      session.harnessId = handedOff.harness_id ?? session.harnessId;
+      session.modelId = handedOff.model_id ?? nextModel;
+      session.thinkingLevel = nextThinking;
+      if (handedOff.sandbox_id !== undefined) session.sandboxId = handedOff.sandbox_id;
+      if (handedOff.sandbox_endpoint_id !== undefined) session.sandboxEndpointId = handedOff.sandbox_endpoint_id;
+      session.titleEmitted = true;
+
+      if (session.t3ThreadId) {
+        recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+          dispatcherSessionId: session.dispatcherSessionId,
+          harness: session.harness,
+          harnessId: session.harnessId,
+          target,
+        });
+      }
+
+      return {
+        ...buildSetup(nextCatalog, session.modelId, session.thinkingLevel),
+        sessionId,
+        harness: session.harness,
+        previousHarness: handedOff.previous_harness ?? previousHarness,
+        harnessId: session.harnessId ?? null,
+        sandboxId: session.sandboxId ?? null,
+        sandboxEndpointId: session.sandboxEndpointId ?? null,
+        transcriptEntries: handedOff.transcript_entries ?? 0,
+      };
     }
     case 'session/cancel':
       session.active?.cancel.abort();
@@ -715,6 +928,9 @@ async function invoke(method, params) {
             compartment: target.compartment,
             policyRevision: target.policyRevision,
           });
+        }
+        if (session.t3ThreadId) {
+          removeThreadSession(threadRegistryPath, session.t3ThreadId, session.dispatcherSessionId ?? sessionId);
         }
       } else {
         run('discard', sessionId);
@@ -751,28 +967,124 @@ async function invoke(method, params) {
         }
         const { message, attachments } = extractPromptAndAttachments(blocks, true);
         result = (async () => {
+          const sessionHarness = session.harness ?? harness;
           let effectiveSessionId = session.dispatcherSessionId ?? sessionId;
           let createdSession = null;
+          let createdFreshSession = false;
           if (session.created === false) {
             const target = session.target ?? defaultTarget;
-            const created = await createSession(dispatcherConfig, {
-              sessionId: effectiveSessionId,
-              project: target.project,
-              repository: target.repository,
-              template: target.template,
-              compartment: target.compartment,
-              policyRevision: target.policyRevision,
-              harness,
-              model: session.modelId,
-              thinkingLevel: session.thinkingLevel,
-              signal: cancel.signal,
-            });
-            validateId(created.session_id);
-            effectiveSessionId = created.session_id;
-            session.dispatcherSessionId = effectiveSessionId;
-            createdSession = created;
-            session.created = true;
-            session.harnessId = created.harness_id;
+            const handoffInfo = parseContextHandoffPrompt(message);
+            const registrySource = handoffInfo?.sourceThreadId
+              ? lookupThreadSession(threadRegistryPath, handoffInfo.sourceThreadId)
+              : null;
+
+            if (session.forkFromSessionId) {
+              const forked = await forkSession(dispatcherConfig, session.forkFromSessionId, {
+                harness: sessionHarness,
+                model: session.modelId,
+                thinkingLevel: session.thinkingLevel,
+                repository: target.repository,
+                project: target.project,
+                template: target.template,
+                signal: cancel.signal,
+              });
+              validateId(forked.session_id);
+              effectiveSessionId = forked.session_id;
+              session.dispatcherSessionId = effectiveSessionId;
+              session.forkedFromSessionId = forked.forked_from_session_id ?? session.forkFromSessionId;
+              session.harness = forked.harness ?? sessionHarness;
+              session.harnessId = forked.harness_id ?? null;
+              session.sandboxId = null;
+              session.sandboxEndpointId = forked.sandbox_endpoint_id ?? null;
+              createdSession = forked;
+              createdFreshSession = true;
+              session.created = true;
+            } else if (handoffInfo?.kind === 'fork' && registrySource?.dispatcherSessionId) {
+              try {
+                const forked = await forkSession(dispatcherConfig, registrySource.dispatcherSessionId, {
+                  harness: sessionHarness,
+                  model: session.modelId,
+                  thinkingLevel: session.thinkingLevel,
+                  repository: target.repository,
+                  project: target.project,
+                  template: target.template,
+                  signal: cancel.signal,
+                });
+                validateId(forked.session_id);
+                effectiveSessionId = forked.session_id;
+                session.dispatcherSessionId = effectiveSessionId;
+                session.forkedFromSessionId = forked.forked_from_session_id ?? registrySource.dispatcherSessionId;
+                session.harness = forked.harness ?? sessionHarness;
+                session.harnessId = forked.harness_id ?? null;
+                session.sandboxId = null;
+                session.sandboxEndpointId = forked.sandbox_endpoint_id ?? null;
+                createdSession = forked;
+                createdFreshSession = true;
+                session.created = true;
+              } catch (err) {
+                if (!(err instanceof ProtocolError) || (err.statusCode !== 404 && err.statusCode !== 409)) {
+                  throw err;
+                }
+              }
+            } else if (handoffInfo?.kind === 'handoff' && registrySource?.dispatcherSessionId) {
+              try {
+                const handedOff = await handoffSession(dispatcherConfig, registrySource.dispatcherSessionId, {
+                  targetHarness: sessionHarness,
+                  model: session.modelId,
+                  thinkingLevel: session.thinkingLevel,
+                  repository: target.repository,
+                  project: target.project,
+                  template: target.template,
+                  signal: cancel.signal,
+                });
+                validateId(handedOff.session_id);
+                effectiveSessionId = handedOff.session_id;
+                session.dispatcherSessionId = effectiveSessionId;
+                session.harness = handedOff.harness ?? sessionHarness;
+                session.harnessId = handedOff.harness_id ?? null;
+                session.sandboxId = handedOff.sandbox_id ?? null;
+                session.sandboxEndpointId = handedOff.sandbox_endpoint_id ?? null;
+                session.t3ThreadId = session.t3ThreadId ?? handoffInfo.sourceThreadId;
+                session.titleEmitted = true;
+                createdSession = handedOff;
+                session.created = true;
+              } catch (err) {
+                if (!(err instanceof ProtocolError) || (err.statusCode !== 404 && err.statusCode !== 409)) {
+                  throw err;
+                }
+              }
+            }
+
+            if (session.created === false) {
+              const created = await createSession(dispatcherConfig, {
+                sessionId: effectiveSessionId,
+                project: target.project,
+                repository: target.repository,
+                template: target.template,
+                compartment: target.compartment,
+                policyRevision: target.policyRevision,
+                harness: sessionHarness,
+                model: session.modelId,
+                thinkingLevel: session.thinkingLevel,
+                signal: cancel.signal,
+              });
+              validateId(created.session_id);
+              effectiveSessionId = created.session_id;
+              session.dispatcherSessionId = effectiveSessionId;
+              createdSession = created;
+              createdFreshSession = true;
+              session.created = true;
+              session.harnessId = created.harness_id;
+            }
+
+            if (session.t3ThreadId) {
+              recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+                dispatcherSessionId: effectiveSessionId,
+                harness: session.harness ?? sessionHarness,
+                harnessId: session.harnessId ?? null,
+                target,
+              });
+            }
           }
           let outcome;
           try {
@@ -781,7 +1093,7 @@ async function invoke(method, params) {
               effectiveSessionId,
               {
                 message,
-                harness,
+                harness: session.harness ?? harness,
                 model: session.modelId,
                 thinkingLevel: session.thinkingLevel,
                 attachments,
@@ -799,7 +1111,7 @@ async function invoke(method, params) {
               disconnect.signal,
             );
           } catch (err) {
-            if (createdSession && !session.hasCompletedTurn && !cancel.signal.aborted && !disconnect.signal.aborted) {
+            if (createdFreshSession && !session.hasCompletedTurn && !cancel.signal.aborted && !disconnect.signal.aborted) {
               const target = session.target ?? defaultTarget;
               await deleteSession(dispatcherConfig, effectiveSessionId, {
                 harnessId: session.harnessId,
@@ -859,8 +1171,8 @@ async function dispatch(request) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new ProtocolError('Invalid parameters');
     const result = await invoke(method, params);
     if (validId) send({ id, result });
-    if (method === 'session/new' || method === 'session/resume') {
-      const advertisedSessionId = method === 'session/new' ? result?.sessionId : params?.sessionId;
+    if (method === 'session/new' || method === 'session/resume' || method === 'session/fork') {
+      const advertisedSessionId = method === 'session/resume' ? params?.sessionId : result?.sessionId;
       if (typeof advertisedSessionId === 'string' && advertisedSessionId.length > 0) {
         send({
           method: 'session/update',

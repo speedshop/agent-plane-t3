@@ -1,0 +1,624 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  extractT3ThreadId,
+  lookupThreadSession,
+  parseContextHandoffPrompt,
+  recordThreadSession,
+  removeThreadSession,
+} from '../lib/thread_registry.mjs';
+
+const local = name => fileURLToPath(new URL('../' + name, import.meta.url));
+const SOURCE_SESSION_ID = '11'.repeat(16);
+const FORKED_SESSION_ID = '22'.repeat(16);
+const SANDBOX_ID = 'aa'.repeat(16);
+const SANDBOX_ENDPOINT_ID = 'bb'.repeat(16);
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      resolve(text ? JSON.parse(text) : {});
+    });
+    req.on('error', reject);
+  });
+}
+
+async function startMockT3Mcp(t) {
+  const toolCalls = [];
+  const server = http.createServer(async (req, res) => {
+    const body = await readBody(req);
+    if (body.method === 'initialize') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'mcp-sess-oaths' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {} } }));
+      return;
+    }
+    if (body.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (body.method === 'tools/call') {
+      toolCalls.push({ name: body.params?.name, arguments: body.params?.arguments });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { content: [{ type: 'text', text: `ok:${body.params?.name}` }] },
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { port } = server.address();
+  return {
+    endpoint: `http://127.0.0.1:${port}/mcp`,
+    authorization: 'Bearer t3-mcp-oaths-token',
+    toolCalls,
+  };
+}
+
+async function startMockDispatcher(t, {
+  onInvocation,
+  onHandoff,
+  onFork,
+  rejectModel,
+} = {}) {
+  const requests = [];
+  const clientToolCompletions = [];
+  let nextSeq = 1;
+  const server = http.createServer(async (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.headers.authorization !== 'Bearer test-op-token') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    const body = req.method === 'POST' ? await readBody(req) : undefined;
+    requests.push({ method: req.method, path: parsed.pathname, query: Object.fromEntries(parsed.searchParams), body });
+
+    if (req.method === 'GET' && parsed.pathname === '/v1/models') {
+      const h = parsed.searchParams.get('harness') ?? 'pi';
+      const byHarness = {
+        pi: { default_model: 'pi-sonnet', models: [{ id: 'pi-sonnet', name: 'Pi Sonnet', thinking_levels: ['low', 'high'], default_thinking_level: 'low' }] },
+        claude: { default_model: 'claude-sonnet-5-5', models: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet', thinking_levels: ['low', 'high'], default_thinking_level: 'low' }] },
+        codex: { default_model: 'gpt-6.3-astra', models: [{ id: 'gpt-6.3-astra', name: 'Codex Astra', thinking_levels: ['medium', 'high'], default_thinking_level: 'medium' }] },
+        agy: { default_model: 'gemini-4-neon', models: [{ id: 'gemini-4-neon', name: 'Gemini Neon', thinking_levels: ['low', 'high'], default_thinking_level: 'low' }] },
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(byHarness[h] ?? byHarness.pi));
+      return;
+    }
+
+    if (req.method === 'POST' && parsed.pathname === '/v1/models/validate') {
+      if (rejectModel && rejectModel(body)) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: 'model_not_allowed', reason: `Model ${body.model} rejected` }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ valid: true, model: body.model, thinking_level: body.thinking_level }));
+      return;
+    }
+
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: SOURCE_SESSION_ID,
+        harness: body.harness ?? 'pi',
+        harness_id: 'h-src-1',
+        sandbox_id: SANDBOX_ID,
+        sandbox_endpoint_id: SANDBOX_ENDPOINT_ID,
+      }));
+      return;
+    }
+
+    const handoffMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/handoff$/.exec(parsed.pathname);
+    if (req.method === 'POST' && handoffMatch) {
+      if (onHandoff) {
+        const custom = onHandoff(handoffMatch[1], body);
+        if (custom?.status && custom.status >= 400) {
+          res.writeHead(custom.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(custom.body));
+          return;
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: handoffMatch[1],
+        harness: body.target_harness,
+        previous_harness: 'pi',
+        previous_harness_id: 'h-src-1',
+        harness_id: `h-${body.target_harness}-2`,
+        model_id: body.model ?? 'claude-sonnet-5-5',
+        sandbox_id: SANDBOX_ID,
+        sandbox_endpoint_id: SANDBOX_ENDPOINT_ID,
+        closure_confirmed: true,
+        transcript_entries: 4,
+      }));
+      return;
+    }
+
+    const forkMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/fork$/.exec(parsed.pathname);
+    if (req.method === 'POST' && forkMatch) {
+      if (onFork) {
+        const custom = onFork(forkMatch[1], body);
+        if (custom?.status && custom.status >= 400) {
+          res.writeHead(custom.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(custom.body));
+          return;
+        }
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: FORKED_SESSION_ID,
+        forked_from_session_id: forkMatch[1],
+        harness: body.harness ?? 'pi',
+        harness_id: `h-fork-${body.harness ?? 'pi'}`,
+        sandbox_endpoint_id: null,
+        seeded_entries: 6,
+      }));
+      return;
+    }
+
+    const clientToolMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/client_tools\/([^/]+)$/.exec(parsed.pathname);
+    if (req.method === 'POST' && clientToolMatch) {
+      clientToolCompletions.push({ sessionId: clientToolMatch[1], callId: clientToolMatch[2], body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const invMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations$/.exec(parsed.pathname);
+    if (req.method === 'POST' && invMatch) {
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: `inv-${requests.length}` }));
+      return;
+    }
+
+    const eventsMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/events$/.exec(parsed.pathname);
+    if (req.method === 'GET' && eventsMatch) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const events = onInvocation ? onInvocation(eventsMatch[1]) : [
+        { sequence: nextSeq++, type: 'text_delta', delta: 'ok' },
+        {
+          sequence: nextSeq++,
+          type: 'invocation_complete',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 400, output_tokens: 120, cache_read_tokens: 50, cost_usd_micros: 900 },
+        },
+      ];
+      for (const ev of events) {
+        res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      }
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/usage$/.test(parsed.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+
+    if (req.method === 'DELETE' && /^\/v1\/sessions\/[0-9a-f]{32}$/.test(parsed.pathname)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ deleted: true }));
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { port } = server.address();
+  return { dispatcherUrl: `http://127.0.0.1:${port}`, requests, clientToolCompletions };
+}
+
+function createSharedHome(t, dispatcherUrl) {
+  const home = mkdtempSync(join(tmpdir(), 'ap-t3-oaths-'));
+  const apNoop = join(home, 'ap-noop');
+  writeFileSync(apNoop, '#!/bin/sh\nexit 0\n');
+  chmodSync(apNoop, 0o755);
+  writeFileSync(join(home, 'operator.token'), 'test-op-token\n');
+  writeFileSync(join(home, 'client.json'), JSON.stringify({
+    dispatcher_url: dispatcherUrl,
+    repository: 'owner/repo',
+    project: 'owner/repo',
+  }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  return { home, apNoop };
+}
+
+async function spawnClient(t, { home, apNoop, harness = 'pi', clientName = 't3-code', extraEnv = {} }) {
+  const proc = spawn(process.execPath, [local('bin/ap-t3.mjs'), '--ap', apNoop, '--home', home, '--harness', harness], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: home,
+    env: { ...process.env, ...extraEnv },
+  });
+  let stderr = '';
+  proc.stderr.on('data', chunk => { stderr += chunk; });
+  const closed = once(proc, 'close');
+  t.after(async () => {
+    proc.stdin.end();
+    const [status] = await closed;
+    assert.equal(status, 0, stderr);
+    assert.equal(stderr, '');
+  });
+
+  const output = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
+  const send = (id, method, params) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const next = async () => {
+    while (true) {
+      const msg = JSON.parse((await output.next()).value);
+      if (msg?.method === 'session/update' && msg?.params?.update?.sessionUpdate === 'available_commands_update') {
+        continue;
+      }
+      return msg;
+    }
+  };
+
+  send(0, 'initialize', { protocolVersion: 2, clientInfo: { name: clientName, version: '0.1.0' } });
+  const init = await next();
+  assert.equal(init.result.protocolVersion, 1);
+  return { send, next, init: init.result };
+}
+
+describe('thread_registry helpers', () => {
+  test('extracts thread ID from direct params, _meta, MCP URL, and Bearer JWT', () => {
+    assert.equal(extractT3ThreadId({ threadId: 't-direct' }), 't-direct');
+    assert.equal(extractT3ThreadId({ _meta: { threadId: 't-meta' } }), 't-meta');
+    assert.equal(
+      extractT3ThreadId({
+        mcpServers: [{ name: 't3-code', type: 'http', url: 'http://127.0.0.1:4100/mcp?threadId=t-query' }],
+      }),
+      't-query',
+    );
+    const jwtPayload = Buffer.from(JSON.stringify({ threadId: 't-jwt' })).toString('base64url');
+    assert.equal(
+      extractT3ThreadId({
+        mcpServers: [{
+          name: 't3-code',
+          type: 'http',
+          url: 'http://127.0.0.1:4100/mcp',
+          headers: [{ name: 'Authorization', value: `Bearer hdr.${jwtPayload}.sig` }],
+        }],
+      }),
+      't-jwt',
+    );
+  });
+
+  test('distinguishes cross-harness handoff from /btw side-chat fork prompts', () => {
+    const handoff = parseContextHandoffPrompt([
+      '## T3 Code interaction mode: Default',
+      'Treat this mode as active until T3 Code supplies a different interaction-mode instruction.',
+      '',
+      'Context handoff (full_thread_summary):',
+      'Provider context handoff. Thread: ba71b321-3d1d-480d-9db4-990a381d13cc. Covered app runs: 1-1.',
+      '',
+      'User message:',
+      'Continue work',
+    ].join('\n'));
+    assert.deepEqual(handoff, { kind: 'handoff', sourceThreadId: 'ba71b321-3d1d-480d-9db4-990a381d13cc' });
+
+    const sideChat = parseContextHandoffPrompt([
+      'Context handoff (full_thread_summary):',
+      'Provider context handoff. Thread: 18b1d0e5-c183-4556-ac50-cd31015e22bd. Covered app runs: 1-4.',
+      '',
+      'You are in a side chat beside the main thread. The main thread may still be running in the same worktree.',
+      '',
+      'User message:',
+      'Quick question',
+    ].join('\n'));
+    assert.deepEqual(sideChat, { kind: 'fork', sourceThreadId: '18b1d0e5-c183-4556-ac50-cd31015e22bd' });
+
+    assert.equal(parseContextHandoffPrompt('Normal user prompt'), null);
+  });
+
+  test('persists, looks up, and conditionally removes thread session entries', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ap-t3-reg-'));
+    try {
+      const regPath = join(dir, 't3-threads.json');
+      recordThreadSession(regPath, 'thread-1', { dispatcherSessionId: SOURCE_SESSION_ID, harness: 'pi' });
+      assert.equal(lookupThreadSession(regPath, 'thread-1')?.dispatcherSessionId, SOURCE_SESSION_ID);
+      // Mismatched session ID must not erase a newer session
+      removeThreadSession(regPath, 'thread-1', FORKED_SESSION_ID);
+      assert.equal(lookupThreadSession(regPath, 'thread-1')?.dispatcherSessionId, SOURCE_SESSION_ID);
+      // Matching session ID removes it
+      removeThreadSession(regPath, 'thread-1', SOURCE_SESSION_ID);
+      assert.equal(lookupThreadSession(regPath, 'thread-1'), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test('T3-SAFE-UI-TOOLS: allows all 7 safe thread-scoped tools, strips cross-thread keys, and blocks disallowed tools', { timeout: 10000 }, async t => {
+  const mcp = await startMockT3Mcp(t);
+  const disp = await startMockDispatcher(t, {
+    onInvocation: () => [
+      { sequence: 1, type: 'client_tool_request', call_id: 'c1', tool: 'link_pull_request', arguments: { url: 'https://github.com/o/r/pull/1', threadId: 'evil-thread' } },
+      { sequence: 2, type: 'client_tool_request', call_id: 'c2', tool: 'unlink_pull_request', arguments: { url: 'https://github.com/o/r/pull/1', environmentId: 'evil-env' } },
+      { sequence: 3, type: 'client_tool_request', call_id: 'c3', tool: 'list_thread_pull_requests', arguments: { thread_id: 'evil-thread-2' } },
+      { sequence: 4, type: 'client_tool_request', call_id: 'c4', tool: 'send_to_user', arguments: { message: 'hi', threadIds: ['a', 'b'] } },
+      { sequence: 5, type: 'client_tool_request', call_id: 'c5', tool: 't3_thread_organize', arguments: { tags: ['qa'], environment_id: 'evil-env-2' } },
+      { sequence: 6, type: 'client_tool_request', call_id: 'c6', tool: 't3_thread_update', arguments: { action: 'rename', title: 'Scoped Title' } },
+      { sequence: 7, type: 'client_tool_request', call_id: 'c7', tool: 't3_queue', arguments: { action: 'list', threadId: 'evil-thread-3' } },
+      { sequence: 8, type: 'client_tool_request', call_id: 'c8', tool: 't3_queue', arguments: { action: 'enqueue', prompt: 'mutating!' } },
+      { sequence: 9, type: 'client_tool_request', call_id: 'c9', tool: 't3_thread_create', arguments: { title: 'disallowed' } },
+      { sequence: 10, type: 'text_delta', delta: 'done' },
+      { sequence: 11, type: 'invocation_complete', stop_reason: 'end_turn' },
+    ],
+  });
+
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const { send, next } = await spawnClient(t, { home, apNoop, harness: 'claude' });
+  const mcpServers = [{
+    name: 't3-code',
+    type: 'http',
+    url: mcp.endpoint,
+    headers: [{ name: 'Authorization', value: mcp.authorization }],
+  }];
+
+  send(1, 'session/new', { mcpServers });
+  const { result: { sessionId } } = await next();
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Exercise T3 tools' }] });
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+  }
+
+  // Only the 7 allowed calls reached T3 MCP, with cross-thread keys stripped.
+  assert.deepEqual(
+    mcp.toolCalls.map(c => c.name),
+    [
+      'link_pull_request',
+      'unlink_pull_request',
+      'list_thread_pull_requests',
+      'send_to_user',
+      't3_thread_organize',
+      't3_thread_update',
+      't3_queue',
+    ],
+  );
+  for (const call of mcp.toolCalls) {
+    assert.equal('threadId' in call.arguments, false);
+    assert.equal('thread_id' in call.arguments, false);
+    assert.equal('threadIds' in call.arguments, false);
+    assert.equal('environmentId' in call.arguments, false);
+    assert.equal('environment_id' in call.arguments, false);
+  }
+
+  // Disallowed calls (c8 mutating t3_queue, c9 t3_thread_create) returned errors to Dispatcher.
+  const byId = new Map(disp.clientToolCompletions.map(c => [c.callId, c.body]));
+  assert.match(byId.get('c8').error, /not allowed/i);
+  assert.match(byId.get('c9').error, /not allowed/i);
+  for (const okId of ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7']) {
+    assert.ok(byId.get(okId)?.result, `expected result for ${okId}`);
+  }
+});
+
+test('T3-TITLES-ATTACHMENTS-USAGE: emits session_info_update without extra thinking turn and syncs native usage logs', { timeout: 10000 }, async t => {
+  const usageDir = mkdtempSync(join(tmpdir(), 'ap-t3-usage-oath-'));
+  t.after(() => rmSync(usageDir, { recursive: true, force: true }));
+
+  const disp = await startMockDispatcher(t);
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+
+  // Interactive client gets derived title + usage log sync with only 1 invocation (no extra thinking call).
+  const { send, next } = await spawnClient(t, {
+    home,
+    apNoop,
+    harness: 'claude',
+    extraEnv: { AP_T3_USAGE_DIR: usageDir },
+  });
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Please fix the flaky database migration test' }] });
+  const updates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+    updates.push(msg.params.update);
+  }
+
+  const titleUpdates = updates.filter(u => u.sessionUpdate === 'session_info_update');
+  assert.deepEqual(titleUpdates.map(u => u.title), ['Fix the flaky database migration test']);
+  const invocationPosts = disp.requests.filter(r => r.method === 'POST' && r.path.endsWith('/invocations'));
+  assert.equal(invocationPosts.length, 1, 'title generation must not trigger an extra LLM/thinking invocation');
+
+  const usageFile = join(usageDir, `${SOURCE_SESSION_ID}.jsonl`);
+  const usageLines = readFileSync(usageFile, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(usageLines[0].type, 'session');
+  assert.equal(usageLines[1].type, 'usage');
+  assert.equal(usageLines[1].usage.input, 400);
+  assert.equal(usageLines[1].usage.output, 120);
+
+  // Non-interactive hidden title generator client cannot start a session or trigger thinking.
+  const hidden = await spawnClient(t, { home, apNoop, harness: 'claude', clientName: 't3-hidden-title' });
+  hidden.send(1, 'session/new', {});
+  const { result: { sessionId: hiddenSid } } = await hidden.next();
+  hidden.send(2, 'session/prompt', { sessionId: hiddenSid, prompt: [{ type: 'text', text: 'Generate a title' }] });
+  const hiddenRes = await hidden.next();
+  assert.ok(hiddenRes.error, 'non-interactive hidden text generation must be rejected');
+  assert.equal(disp.requests.filter(r => r.method === 'POST' && r.path.endsWith('/invocations')).length, 1);
+});
+
+test('T3-IN-PLACE-HANDOFF: direct ACP session/handoff swaps harness in place preserving sandbox and thread continuity', { timeout: 10000 }, async t => {
+  const disp = await startMockDispatcher(t);
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const { send, next } = await spawnClient(t, { home, apNoop, harness: 'pi' });
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  // First turn materializes the session on Pi with SANDBOX_ID.
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Write qa_pi.txt' }] });
+  while ((await next()).id !== 2) {}
+
+  // In-place handoff from pi -> claude on the same session.
+  send(3, 'session/handoff', { sessionId, targetHarness: 'claude', modelId: 'claude-sonnet-5-5', thinkingLevel: 'high' });
+  const handoffRes = await next();
+  assert.equal(handoffRes.id, 3);
+  assert.equal(handoffRes.result.sessionId, sessionId);
+  assert.equal(handoffRes.result.harness, 'claude');
+  assert.equal(handoffRes.result.previousHarness, 'pi');
+  assert.equal(handoffRes.result.sandboxId, SANDBOX_ID);
+  assert.equal(handoffRes.result.sandboxEndpointId, SANDBOX_ENDPOINT_ID);
+
+  const handoffPost = disp.requests.find(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/handoff`);
+  assert.ok(handoffPost);
+  assert.deepEqual(handoffPost.body, {
+    target_harness: 'claude',
+    model: 'claude-sonnet-5-5',
+    thinking_level: 'high',
+  });
+
+  // Subsequent turn continues on the same session ID with the new model.
+  send(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Read qa_pi.txt' }] });
+  while ((await next()).id !== 4) {}
+  const invPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/invocations`);
+  assert.equal(invPosts.length, 2);
+  assert.equal(invPosts[1].body.model, 'claude-sonnet-5-5');
+  assert.equal(invPosts[1].body.thinking_level, 'high');
+});
+
+test('T3-IN-PLACE-HANDOFF: cross-process T3 provider handoff swaps harness in place via shared thread registry', { timeout: 10000 }, async t => {
+  const disp = await startMockDispatcher(t);
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const t3ThreadId = 'ba71b321-3d1d-480d-9db4-990a381d13cc';
+
+  // Process 1: ap-t3 --harness pi creates SOURCE_SESSION_ID for t3ThreadId.
+  const piClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  piClient.send(1, 'session/new', { threadId: t3ThreadId });
+  const { result: { sessionId: piSid } } = await piClient.next();
+  piClient.send(2, 'session/prompt', { sessionId: piSid, prompt: [{ type: 'text', text: 'Create file in sandbox' }] });
+  while ((await piClient.next()).id !== 2) {}
+
+  // Process 2: ap-t3 --harness claude receives T3's provider context handoff prompt for the same t3ThreadId.
+  const claudeClient = await spawnClient(t, { home, apNoop, harness: 'claude' });
+  claudeClient.send(1, 'session/new', { threadId: t3ThreadId });
+  const { result: { sessionId: claudeSid } } = await claudeClient.next();
+  const handoffPrompt = [
+    '## T3 Code interaction mode: Default',
+    'Treat this mode as active until T3 Code supplies a different interaction-mode instruction.',
+    '',
+    'Context handoff (full_thread_summary):',
+    `Provider context handoff. Thread: ${t3ThreadId}. Covered app runs: 1-1.`,
+    '',
+    'User message:',
+    'Read the file created by Pi',
+  ].join('\n');
+  claudeClient.send(2, 'session/prompt', { sessionId: claudeSid, prompt: [{ type: 'text', text: handoffPrompt }] });
+  const claudeUpdates = [];
+  while (true) {
+    const msg = await claudeClient.next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+    claudeUpdates.push(msg.params.update);
+  }
+
+  // Must have called POST /v1/sessions/:id/handoff instead of creating a second session.
+  const createPosts = disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions');
+  assert.equal(createPosts.length, 1, 'provider handoff must not create a second Agent Plane session');
+  const handoffPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/handoff`);
+  assert.equal(handoffPosts.length, 1);
+  assert.equal(handoffPosts[0].body.target_harness, 'claude');
+
+  // Must preserve existing thread title (no session_info_update clobber).
+  assert.deepEqual(claudeUpdates.filter(u => u.sessionUpdate === 'session_info_update'), []);
+});
+
+test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated sessions with zero inherited grants', { timeout: 10000 }, async t => {
+  const mcp = await startMockT3Mcp(t);
+  const disp = await startMockDispatcher(t);
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const t3ThreadId = '18b1d0e5-c183-4556-ac50-cd31015e22bd';
+
+  const piClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  assert.deepEqual(piClient.init.agentCapabilities.sessionCapabilities.fork, {});
+
+  // Create source session on Pi with T3 MCP server.
+  piClient.send(1, 'session/new', {
+    threadId: t3ThreadId,
+    mcpServers: [{ name: 't3-code', type: 'http', url: mcp.endpoint, headers: [{ name: 'Authorization', value: mcp.authorization }] }],
+  });
+  const { result: { sessionId: srcSid } } = await piClient.next();
+  piClient.send(2, 'session/prompt', { sessionId: srcSid, prompt: [{ type: 'text', text: 'Initial context' }] });
+  while ((await piClient.next()).id !== 2) {}
+
+  // 1. Direct ACP session/fork launches an isolated session with sandboxEndpointId: null and seededEntries.
+  piClient.send(3, 'session/fork', { sessionId: srcSid, harness: 'claude', modelId: 'claude-sonnet-5-5' });
+  const forkRes = await piClient.next();
+  assert.equal(forkRes.id, 3);
+  assert.equal(forkRes.result.sessionId, FORKED_SESSION_ID);
+  assert.notEqual(forkRes.result.sessionId, SOURCE_SESSION_ID);
+  assert.equal(forkRes.result.forkedFromSessionId, SOURCE_SESSION_ID);
+  assert.equal(forkRes.result.sandboxEndpointId, null);
+  assert.equal(forkRes.result.seededEntries, 6);
+
+  const forkPost = disp.requests.find(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/fork`);
+  assert.ok(forkPost);
+  assert.equal(forkPost.body.harness, 'claude');
+  assert.equal(forkPost.body.model, 'claude-sonnet-5-5');
+
+  // 2. Cross-process /btw side-chat prompt triggers fork (NOT handoff) into a fresh isolated session.
+  const codexClient = await spawnClient(t, { home, apNoop, harness: 'codex' });
+  codexClient.send(1, 'session/new', {});
+  const { result: { sessionId: sideSid } } = await codexClient.next();
+  const sideChatPrompt = [
+    'Context handoff (full_thread_summary):',
+    `Provider context handoff. Thread: ${t3ThreadId}. Covered app runs: 1-2.`,
+    '',
+    'You are in a side chat beside the main thread. The main thread may still be running in the same worktree.',
+    '',
+    'User message:',
+    'Explain how the auth middleware works',
+  ].join('\n');
+  codexClient.send(2, 'session/prompt', { sessionId: sideSid, prompt: [{ type: 'text', text: sideChatPrompt }] });
+  const sideUpdates = [];
+  while (true) {
+    const msg = await codexClient.next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+    sideUpdates.push(msg.params.update);
+  }
+
+  const allForkPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/fork`);
+  assert.equal(allForkPosts.length, 2);
+  assert.equal(allForkPosts[1].body.harness, 'codex');
+  // Must NEVER call /handoff for a side-chat fork!
+  assert.equal(disp.requests.filter(r => r.path.endsWith('/handoff')).length, 0);
+  // Invocation ran on the new forked session ID, not the parent session ID.
+  assert.ok(disp.requests.some(r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations`));
+  // Side-chat title derived from trailing User message.
+  assert.deepEqual(
+    sideUpdates.filter(u => u.sessionUpdate === 'session_info_update').map(u => u.title),
+    ['Explain how the auth middleware works'],
+  );
+});

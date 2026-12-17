@@ -98,9 +98,10 @@ module T3BridgeSteps
       sentences: [
         "Safe thread-scoped tools (`link_pull_request`, `unlink_pull_request`, `list_thread_pull_requests`, `send_to_user`, `t3_thread_organize`, `t3_thread_update`, and read-only `t3_queue`) are strictly allowlisted and scoped to the current thread."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Port thread-scoped T3McpProxy allowlist."
+      files: ["lib/t3_mcp_proxy.mjs", "lib/dispatcher.mjs", "bin/ap-t3.mjs", "test/t3_mcp_proxy.test.mjs", "test/handoff_fork_and_oaths.test.mjs"],
+      note: "T3McpProxy enforces strict tool allowlist, strips cross-thread/environment keys, restricts t3_queue to list/read, and bridges Dispatcher client_tool_request events."
     ),
     Rule.new(
       id: "T3-TITLES-ATTACHMENTS-USAGE",
@@ -108,10 +109,10 @@ module T3BridgeSteps
       sentences: [
         "The adapter forwards image attachments, emits `session_info_update` thread title updates without triggering unnecessary thinking, and syncs Agent Plane usage logs into T3 Code's usage graphs."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:every_harness],
-      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/html_sanitize.mjs", "test/multi_harness.test.mjs"],
-      note: "Image attachments (data: URIs), session_info_update streaming, and GET /v1/sessions/:id/usage are wired; T3 usage graph sync and background title generation remain todo."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/errors.mjs", "lib/html_sanitize.mjs", "lib/usage-log.mjs", "lib/sync.mjs", "test/usage-log.test.mjs", "test/preview_and_rename.test.mjs", "test/handoff_fork_and_oaths.test.mjs"],
+      note: "Forwards data:image/* attachments, emits session_info_update titles via local derivation and t3_thread_update without extra thinking invocations, and syncs usage logs to native T3 directories/SQLite for pi, claude, codex, and agy."
     ),
     Rule.new(
       id: "T3-IN-PLACE-HANDOFF",
@@ -119,9 +120,10 @@ module T3BridgeSteps
       sentences: [
         "Triggering a T3 provider handoff switches the underlying Agent Plane session's harness in place (preserving the existing sandbox workspace) while keeping the T3 thread continuous."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      note: "Option A in-place harness swap wired into T3 provider handoff."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/thread_registry.mjs", "test/handoff_fork_and_oaths.test.mjs"],
+      note: "Wired ACP session/handoff and cross-process T3 provider handoff (via shared thread registry) to POST /v1/sessions/:id/handoff, preserving sandbox workspace and thread continuity."
     ),
     Rule.new(
       id: "T3-CONTEXT-FORK",
@@ -129,9 +131,10 @@ module T3BridgeSteps
       sentences: [
         "Forking a T3 thread launches a new isolated Agent Plane session seeded with the forked context and zero inherited grants."
       ],
-      status: :todo,
+      status: :implemented,
       tags: [:t3_blocker],
-      note: "Wire T3 context fork to Agent Plane session fork."
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/thread_registry.mjs", "test/handoff_fork_and_oaths.test.mjs"],
+      note: "Wired ACP session/fork and /btw side-chat context forks to POST /v1/sessions/:id/fork with isolated session identity, null sandbox_endpoint_id, and zero inherited grants or parent T3 MCP credentials."
     ),
     Rule.new(
       id: "T3-READONLY-PREVIEWS",
