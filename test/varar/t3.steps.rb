@@ -13,7 +13,7 @@ module T3BridgeSteps
         "`ap-t3.mjs` runs hosted Pi sessions via the public `ap` client (`new --defer`, `discard`, `resume --interface rpc --tail`), mapping T3 session IDs to Agent Plane session IDs and fencing stale pane output on resume."
       ],
       status: :implemented,
-      files: ["bin/ap-t3.mjs", "lib/pi.mjs", "lib/wire.mjs", "test/acp.test.mjs"],
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "lib/wire.mjs", "test/acp.test.mjs"],
       note: "Implemented in PR #1 (build/acp)."
     ),
     Rule.new(
@@ -78,7 +78,7 @@ module T3BridgeSteps
       ],
       status: :implemented,
       tags: [:every_harness],
-      files: ["bin/ap-t3.mjs", "lib/pi.mjs", "lib/dispatcher.mjs", "test/acp.test.mjs", "test/multi_harness.test.mjs"],
+      files: ["bin/ap-t3.mjs", "lib/dispatcher.mjs", "test/acp.test.mjs", "test/multi_harness.test.mjs"],
       note: "Applies hostedPrompt sanitization uniformly across pi, claude, codex, and agy."
     ),
     Rule.new(
@@ -89,7 +89,7 @@ module T3BridgeSteps
       ],
       status: :implemented,
       tags: [:t3_blocker, :every_harness],
-      files: ["lib/html_sanitize.mjs", "lib/dispatcher.mjs", "lib/pi.mjs", "test/multi_harness.test.mjs"],
+      files: ["lib/html_sanitize.mjs", "lib/dispatcher.mjs", "test/multi_harness.test.mjs"],
       note: "Enforces inline-only HTML and data:-only image policy across all 4 harnesses."
     ),
     Rule.new(

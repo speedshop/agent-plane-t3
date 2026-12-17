@@ -199,7 +199,7 @@ async function spawnBridge(t, { dispatcherUrl, signed = false }) {
 
   const proc = spawn(
     process.execPath,
-    [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'codex'],
+    [local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--harness', 'codex'],
     { stdio: ['pipe', 'pipe', 'pipe'], cwd: home },
   );
   let stderr = '';
