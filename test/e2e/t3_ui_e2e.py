@@ -369,6 +369,16 @@ class T3CodeE2ETest(unittest.TestCase):
         )
         self.__class__.projects_added += 1
 
+    def _ensure_active_thread(self, folder_path: Path):
+        composer = self.page.locator("[role='textbox'][aria-label^='Message']").first
+        if composer.is_visible():
+            return
+        if self.__class__.projects_added > 0:
+            self.page.goto(f"{self.base_url}/", wait_until="networkidle")
+            if composer.is_visible():
+                return
+        self._add_local_project(folder_path)
+
     def _submit_prompt(self, text: str):
         box = self.page.locator("[role='textbox'][aria-label^='Message']").first
         box.wait_for(state="visible")
@@ -416,6 +426,7 @@ class T3CodeE2ETest(unittest.TestCase):
 
     def test_03_readonly_preview_command_in_t3_ui(self):
         """Sending /preview 3000 in T3 runs read-only lookup via real ap-t3 + ap CLI."""
+        self._ensure_active_thread(self.primary_project_dir)
         self._submit_prompt("/preview 3000")
         expected_markers = (
             "No running Agent Plane workspace for this thread. Nothing was started or woken.",
@@ -439,6 +450,7 @@ class T3CodeE2ETest(unittest.TestCase):
     def test_04_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
         """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply, sandbox bash, html_preview, and Usage."""
         if REAL_HARNESS_ENABLED:
+            self._ensure_active_thread(self.primary_project_dir)
             self._submit_prompt("SCRIPT_ECHO_MODEL")
             self._wait_for_body_text("SCRIPTED_MODEL:", timeout_sec=120.0)
 
