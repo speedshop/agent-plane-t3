@@ -236,7 +236,6 @@ test('BUG-006a: /preview in dispatcher mode queries Dispatcher HTTP endpoints us
   const { result: { sessionId } } = await next();
   assert.notEqual(sessionId, DISPATCHER_SESSION_ID);
 
-  // First turn creates the session in Dispatcher and binds session.dispatcherSessionId.
   send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
   while (true) {
     const msg = await next();
@@ -246,7 +245,6 @@ test('BUG-006a: /preview in dispatcher mode queries Dispatcher HTTP endpoints us
     }
   }
 
-  // /preview 3000 should query Dispatcher HTTP endpoints with DISPATCHER_SESSION_ID, NOT shell out to ap-noop.
   send(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: '/preview 3000' }] });
   const previewMsg = await next();
   assert.equal(previewMsg.method, 'session/update', `expected session/update, got ${JSON.stringify(previewMsg)}`);
@@ -257,7 +255,6 @@ test('BUG-006a: /preview in dispatcher mode queries Dispatcher HTTP endpoints us
   assert.equal(previewDone.id, 3);
   assert.equal(previewDone.result.stopReason, 'end_turn');
 
-  // /preview 8080 (no match) should show ap preview start instructions with DISPATCHER_SESSION_ID and SANDBOX_ID.
   send(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: '/preview 8080' }] });
   const missMsg = await next();
   assert.equal(missMsg.method, 'session/update');
@@ -266,7 +263,6 @@ test('BUG-006a: /preview in dispatcher mode queries Dispatcher HTTP endpoints us
   assert.equal(missDone.id, 4);
   assert.equal(missDone.result.stopReason, 'end_turn');
 
-  // /preview revoke should be read-only and reference DISPATCHER_SESSION_ID.
   send(5, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: `/preview revoke ${PREVIEW_ID}` }] });
   const revokeMsg = await next();
   assert.equal(revokeMsg.method, 'session/update');
@@ -322,7 +318,6 @@ test('BUG-007: t3_thread_update rename and regenerate_title are not clobbered at
     headers: [{ name: 'Authorization', value: mcp.authorization }],
   }];
 
-  // 1. Rename via t3_thread_update must emit session_info_update with the new title and NOT overwrite at end-of-turn.
   send(1, 'session/new', { mcpServers });
   const { result: { sessionId: sid1 } } = await next();
   send(2, 'session/prompt', { sessionId: sid1, prompt: [{ type: 'text', text: 'Please rename this thread to something else' }] });
@@ -342,7 +337,6 @@ test('BUG-007: t3_thread_update rename and regenerate_title are not clobbered at
     [{ action: 'rename', title: 'Custom Renamed Title' }],
   );
 
-  // 2. regenerate_title via t3_thread_update must NOT be overwritten at end-of-turn.
   mcp.toolCalls.length = 0;
   mode = 'regenerate';
   send(3, 'session/new', { mcpServers });
@@ -364,7 +358,6 @@ test('BUG-007: t3_thread_update rename and regenerate_title are not clobbered at
     [{ action: 'regenerate_title' }],
   );
 
-  // 3. session/resume must NOT overwrite an existing thread's title at end-of-turn.
   mcp.toolCalls.length = 0;
   mode = 'followup';
   const resumedId = 'ff'.repeat(16);

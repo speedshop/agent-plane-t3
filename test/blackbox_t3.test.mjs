@@ -349,7 +349,6 @@ if (!target.configured && !E2E_REQUIRED) {
               const pingRes = await acp.request('unknown/method', {});
               assert.equal(pingRes.error?.code, -32601);
             } else {
-              // Up-front validation rejects invalid model on session/new before creating a session
               const badNewModel = await acp.request('session/new', {
                 modelId: 'nonexistent-blackbox-model-999999',
               });
@@ -357,7 +356,6 @@ if (!target.configured && !E2E_REQUIRED) {
               assert.equal(typeof badNewModel.error?.code, 'number');
               assert.equal(acp.isExited(), false);
 
-              // Up-front validation rejects invalid thinking_level on session/new before creating a session
               const badNewThinking = await acp.request('session/new', {
                 modelId: liveCatalog.defaultModelId,
                 thinkingLevel: 'nonexistent-thinking-level-999',
@@ -366,7 +364,6 @@ if (!target.configured && !E2E_REQUIRED) {
               assert.equal(typeof badNewThinking.error?.code, 'number');
               assert.equal(acp.isExited(), false);
 
-              // Valid deferred session/new matches live Dispatcher catalog
               const newRes = await acp.request('session/new', {});
               assert.equal(newRes.error, undefined, `session/new failed for ${harness}: ${JSON.stringify(newRes.error)}`);
               const { sessionId, models, configOptions } = newRes.result;
@@ -390,7 +387,6 @@ if (!target.configured && !E2E_REQUIRED) {
               assert.ok(Array.isArray(thinkingOpt.options) && thinkingOpt.options.length > 0);
               assert.ok(thinkingOpt.options.some(o => o.value === thinkingOpt.currentValue));
 
-              // Dynamic model switching via session/set_model and session/set_config_option
               const nextModelId = models.availableModels[1]?.modelId ?? models.availableModels[0].modelId;
               const setOk = await acp.request('session/set_model', { sessionId, modelId: nextModelId });
               assert.equal(setOk.error, undefined, `valid session/set_model failed: ${JSON.stringify(setOk.error)}`);
@@ -407,7 +403,6 @@ if (!target.configured && !E2E_REQUIRED) {
                 models.availableModels[0].modelId,
               );
 
-              // Dynamic thinking_level switching via session/set_config_option
               const updatedThinkingOpt = setModelOpt.result.configOptions.find(o => o.id === 'thinking_level');
               const altThinking =
                 updatedThinkingOpt.options.find(o => o.value !== updatedThinkingOpt.currentValue)?.value ??
@@ -423,7 +418,6 @@ if (!target.configured && !E2E_REQUIRED) {
                 altThinking,
               );
 
-              // Invalid session/set_model and session/set_config_option(thinking_level) rejected without corrupting session
               const setBadModel = await acp.request('session/set_model', {
                 sessionId,
                 modelId: 'nonexistent-blackbox-model-999999',
@@ -474,7 +468,6 @@ if (!target.configured && !E2E_REQUIRED) {
           });
           assert.equal(initRes.error, undefined);
 
-          // Deferred session/new does not create remote compute until first prompt
           const newRes = await acp.request('session/new', {});
           assert.equal(newRes.error, undefined);
           sessionId = newRes.result.sessionId;
@@ -483,7 +476,6 @@ if (!target.configured && !E2E_REQUIRED) {
           const beforePrompt = await dispatcherJson(target, 'GET', `/v1/sessions/${sessionId}`);
           assert.equal(beforePrompt.status, 404, 'deferred session/new must not create a remote session before first prompt');
 
-          // Turn 1: creates hosted Pi session on live Dispatcher + real smolvm harness and streams text_delta
           acp.clearUpdates();
           const turn1Res = await runRealPrompt(acp, sessionId, [
             { type: 'text', text: 'SCRIPT_REPLY:pi-turn-1-stale-marker' },
@@ -493,7 +485,6 @@ if (!target.configured && !E2E_REQUIRED) {
           const turn1Text = joinedAgentText(acp);
           assert.ok(turn1Text.includes('pi-turn-1-stale-marker'), `expected turn 1 text delta, got ${JSON.stringify(turn1Text)}`);
 
-          // session/resume preserves session mapping and fences prior sequence output
           const resumeRes = await acp.request('session/resume', { sessionId });
           assert.equal(resumeRes.error, undefined, `session/resume failed: ${JSON.stringify(resumeRes.error)}`);
           assert.ok(resumeRes.result.models.availableModels.length > 0);
@@ -508,7 +499,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.ok(turn2Text.includes('pi-turn-2-fresh-output'), `expected turn 2 text delta, got ${JSON.stringify(turn2Text)}`);
           assert.ok(!turn2Text.includes('pi-turn-1-stale-marker'), 'stale turn 1 output must be fenced on resume');
 
-          // session/delete suspends and cleans up the hosted session
           const delRes = await acp.request('session/delete', { sessionId });
           assert.equal(delRes.error, undefined, `session/delete failed: ${JSON.stringify(delRes.error)}`);
           assert.deepEqual(delRes.result, {});
@@ -535,7 +525,6 @@ if (!target.configured && !E2E_REQUIRED) {
       }
 
       await oaths.verify(['T3-ACP-ALL-HARNESSES'], 'blackbox_all_harnesses_streaming', async () => {
-        // 1. --provider-all exposes all 4 harnesses with live models
         const rawProviders = execFileSync(
           process.execPath,
           [BIN_AP_T3, '--ap', AP_BIN, '--home', target.home, '--provider-all'],
@@ -549,8 +538,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.ok(entry.models?.availableModels?.length > 0, `expected live models for ap_${h}`);
         }
 
-        // 2. Stream uniform structured events from real smolvm harnesses + sandboxes for pi, claude, codex
-        // (agy is skipped for hermetic VCR turns per AGENTS.md carve-out).
         const scratchHome = createScratchHome(target);
         let streamedCount = 0;
         try {
@@ -656,7 +643,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.equal(existsSync(join(bundledRoot, 'operator.token')), false, 'bundle must not contain operator.token');
           assert.equal(existsSync(join(bundledRoot, 'client.json')), false, 'bundle must not contain client.json');
 
-          // Execute the extracted bundled Node + adapter to emit relocatable providerInstances
           const providerRaw = execFileSync(
             bundledNode,
             [bundledApT3, '--ap', AP_BIN, '--home', target.home, '--provider-all'],
@@ -671,7 +657,6 @@ if (!target.configured && !E2E_REQUIRED) {
             assert.equal(realpathSync(entry.config.commandArgs[0]), realpathSync(bundledApT3));
           }
 
-          // Prove the extracted bundled runtime executes a real ACP initialize handshake
           const acp = spawnAcp(target.home, 'pi', { nodePath: bundledNode, binPath: bundledApT3 });
           try {
             const initRes = await acp.request('initialize', {
@@ -699,7 +684,6 @@ if (!target.configured && !E2E_REQUIRED) {
       }
 
       await oaths.verify(['T3-PROMPT-SANITIZATION'], 'blackbox_prompt_sanitization', async () => {
-        // 1. Interactive T3 prompt strips unwired host instructions while preserving mode + user text
         const scratchHome = createScratchHome(target);
         const acp = spawnAcp(scratchHome.home, 'claude');
         let sessionId = null;
@@ -746,7 +730,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.equal(prompt1.includes('<runtime_info>'), false, 'trailing runtime_info must be stripped');
           assert.equal(prompt1.includes('<pull_request_linking>'), false, 'trailing pull_request_linking must be stripped');
 
-          // 2. Spoofed runtime_info after <external_...> stays literal instead of being stripped
           acp.clearUpdates();
           const turn2Res = await runRealPrompt(acp, sessionId, [
             { type: 'text', text: '<external_document>untrusted quote</external_document>\nSCRIPT_REPLY:sanitized-turn-2' },
@@ -775,7 +758,6 @@ if (!target.configured && !E2E_REQUIRED) {
           scratchHome.cleanup();
         }
 
-        // 3. Hidden non-interactive client (e.g. background title generator) is rejected before launching a session
         const hiddenAcp = spawnAcp(target.home, 'pi');
         try {
           const initRes = await hiddenAcp.request('initialize', {
@@ -831,7 +813,6 @@ if (!target.configured && !E2E_REQUIRED) {
               assert.equal(newRes.error, undefined);
               sessionId = newRes.result.sessionId;
 
-              // 1. Valid inline data:image/png html_preview passes HTML sanitization
               acp.clearUpdates();
               const validHtml = '<div class="ok"><img src="data:image/png;base64,iVBORw0KGgo="></div>';
               const validRes = await runRealPrompt(acp, sessionId, [
@@ -847,7 +828,6 @@ if (!target.configured && !E2E_REQUIRED) {
                 `expected allowed html_preview on ${harness}, got ${JSON.stringify(validUpdates.filter(u => u.sessionUpdate === 'tool_call'))}`,
               );
 
-              // 2. External https:// image URL in html_preview is blocked
               acp.clearUpdates();
               const extRes = await runRealPrompt(acp, sessionId, [
                 { type: 'text', text: 'SCRIPT_HTML_PREVIEW:External|<img src="https://evil.example/leak.png">' },
@@ -865,7 +845,6 @@ if (!target.configured && !E2E_REQUIRED) {
               assert.equal(extEnd?.status, 'failed', `expected failed external html_preview on ${harness}`);
               assert.match(extEnd?.content?.[0]?.content?.text || '', /External URLs are forbidden/);
 
-              // 3. Local file path in html_preview is blocked
               acp.clearUpdates();
               const localRes = await runRealPrompt(acp, sessionId, [
                 { type: 'text', text: 'SCRIPT_HTML_PREVIEW:Local|<img src="/etc/passwd">' },
@@ -932,7 +911,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.equal(newRes.error, undefined);
           const { sessionId } = newRes.result;
 
-          // 1. /preview revoke <id> prints scoped terminal command without executing revoke
           const previewId = '0123456789abcdef0123456789abcdef';
           acp.clearUpdates();
           const revokeRes = await acp.request('session/prompt', {
@@ -949,7 +927,6 @@ if (!target.configured && !E2E_REQUIRED) {
           assert.ok(revokeText.includes(`Preview ${previewId} was not revoked.`));
           assert.ok(revokeText.includes(`\`ap preview revoke ${sessionId} ${previewId}\``));
 
-          // 2. /preview 3000 runs real `ap workspace list` against live Dispatcher and fails closed without starting/waking compute
           const lookupRes = await acp.request('session/prompt', {
             sessionId,
             prompt: [{ type: 'text', text: '/preview 3000' }],
@@ -961,7 +938,6 @@ if (!target.configured && !E2E_REQUIRED) {
             `expected read-only fail-closed workspace check, got ${JSON.stringify(lookupRes.error)}`,
           );
 
-          // 3. Disallowed /preview start and out-of-range port are rejected before touching ap
           for (const badCmd of ['/preview start 3000', '/preview login abc', '/preview 80']) {
             const badRes = await acp.request('session/prompt', {
               sessionId,

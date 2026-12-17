@@ -174,7 +174,6 @@ test('promptDispatcher survives a mid-turn dispatcher drop and 503s, resuming fr
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write(`data: ${JSON.stringify({ sequence: 1, type: 'text_delta', delta: 'Hello ' })}\n\n`);
         res.write(`data: ${JSON.stringify({ sequence: 2, type: 'text_delta', delta: 'world' })}\n\n`);
-        // Simulate dispatcher restart closing the stream cleanly mid-turn
         res.end();
         return;
       }
@@ -186,7 +185,6 @@ test('promptDispatcher survives a mid-turn dispatcher drop and 503s, resuming fr
       }
 
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      // Intentionally replay sequence 2 to verify deduplication
       res.write(`data: ${JSON.stringify({ sequence: 2, type: 'text_delta', delta: 'world' })}\n\n`);
       res.write(`data: ${JSON.stringify({ sequence: 3, type: 'text_delta', delta: '!' })}\n\n`);
       res.write(`data: ${JSON.stringify({ sequence: 4, type: 'invocation_complete', stop_reason: 'end_turn' })}\n\n`);
@@ -466,7 +464,6 @@ test('promptDispatcher cancels backend invocation when inactivity watchdog fires
   );
 
   assert.ok(Date.now() - startedAt < 2_000, 'should abort promptly after streamIdleTimeoutMs');
-  // Allow the async fire-and-forget cancelInvocation request to complete on loopback
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(cancelCount, 1, 'expected backend invocation to be cancelled instead of orphaned');
 });

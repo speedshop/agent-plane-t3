@@ -81,7 +81,6 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
     const body = req.method === 'POST' ? await readBody(req) : undefined;
     requests.push({ method: req.method, path: parsed.pathname, query: Object.fromEntries(parsed.searchParams), body });
 
-    // GET /v1/models?harness=<h>
     if (req.method === 'GET' && parsed.pathname === '/v1/models') {
       const harness = parsed.searchParams.get('harness');
       const entry = CATALOG[harness];
@@ -95,7 +94,6 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // POST /v1/models/validate
     if (req.method === 'POST' && parsed.pathname === '/v1/models/validate') {
       const { harness, model, thinking_level: thinkingLevel } = body;
       const entry = CATALOG[harness];
@@ -115,7 +113,6 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // POST /v1/sessions
     if (req.method === 'POST' && parsed.pathname === '/v1/sessions') {
       sessionCounter += 1;
       const sessionId = sessionCounter.toString(16).padStart(32, '0');
@@ -130,14 +127,12 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // DELETE /v1/sessions/:id
     if (req.method === 'DELETE' && /^\/v1\/sessions\/[0-9a-f]{32}$/.test(parsed.pathname)) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ deleted: true }));
       return;
     }
 
-    // POST /v1/sessions/:id/attachments
     if (req.method === 'POST' && /^\/v1\/sessions\/[0-9a-f]{32}\/attachments$/.test(parsed.pathname)) {
       attachmentCounter += 1;
       res.writeHead(201, { 'Content-Type': 'application/json' });
@@ -145,14 +140,12 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // GET /v1/sessions/:id/usage
     if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/usage$/.test(parsed.pathname)) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ input_tokens: 120, output_tokens: 45, cost_usd: 0.0021 }));
       return;
     }
 
-    // POST /v1/sessions/:id/invocations
     const invokeMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations$/.exec(parsed.pathname);
     if (req.method === 'POST' && invokeMatch) {
       invocationCounter += 1;
@@ -165,7 +158,6 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // POST /v1/sessions/:id/invocations/:inv_id/cancel
     const cancelMatch = /^\/v1\/sessions\/[0-9a-f]{32}\/invocations\/([^/]+)\/cancel$/.exec(parsed.pathname);
     if (req.method === 'POST' && cancelMatch) {
       const invId = decodeURIComponent(cancelMatch[1]);
@@ -184,7 +176,6 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       return;
     }
 
-    // GET /v1/sessions/:id/events?invocation_id=...
     if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}\/events$/.test(parsed.pathname)) {
       const invId = parsed.searchParams.get('invocation_id');
       const state = activeStreams.get(invId);
@@ -365,7 +356,6 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
   }));
   writeFileSync(join(home, 'operator.token'), disp.token);
 
-  // --provider-all with live Dispatcher
   const { stdout: allRaw } = await execFileAsync(process.execPath, [
     local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--provider-all',
   ], { encoding: 'utf8' });
@@ -378,14 +368,12 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
   assert.equal(allOut.providerInstances.ap_codex.models.currentModelId, 'gpt-5-codex');
   assert.equal(allOut.providerInstances.ap_agy.models.currentModelId, 'gemini-2.5-pro');
 
-  // --provider with single harness
   const { stdout: singleRaw } = await execFileAsync(process.execPath, [
     local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'codex', '--provider',
   ], { encoding: 'utf8' });
   const singleOut = JSON.parse(singleRaw);
   assert.deepEqual(Object.keys(singleOut.providerInstances), ['ap_codex']);
 
-  // Offline fallback when Dispatcher is unreachable
   writeFileSync(join(home, 'client.json'), JSON.stringify({
     repository: 'owner/repo',
     dispatcher_url: 'unix:///tmp/nonexistent-ap-dispatcher-socket.sock',
@@ -397,7 +385,6 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
   const offlineOut = JSON.parse(offlineRaw);
   assert.equal(offlineOut.providerInstances.ap_claude.models.currentModelId, 'fallback-claude-model');
 
-  // Reject unknown --harness with exit code 2
   await assert.rejects(
     execFileAsync(process.execPath, [
       local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'unknown', '--provider',
@@ -457,7 +444,6 @@ test('all 4 harnesses (pi, claude, codex, agy) stream normalized SSE events over
       const fullText = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
       assert.equal(fullText, `[${harness}:${expectedModel}] hello world`);
 
-      // Verify usage endpoint helper works against Dispatcher
       const usage = await getUsage({ dispatcherUrl: disp.dispatcherUrl, token: disp.token }, sessionId);
       assert.equal(usage.input_tokens, 120);
 
@@ -471,36 +457,30 @@ test('up-front validation rejects invalid (harness, model, thinking_level) befor
   const disp = await startFakeDispatcher(t, { transport: 'unix' });
   const { send, next } = await spawnClient(t, { harness: 'claude', dispatcherUrl: disp.dispatcherUrl });
 
-  // Invalid model on session/new -> rejected BEFORE POST /v1/sessions
   send(1, 'session/new', { modelId: 'gpt-5-codex' });
   const badModel = await next();
   assert.equal(badModel.error.code, -32602);
   assert.match(badModel.error.message, /not allowed/);
   assert.equal(disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions').length, 0);
 
-  // Invalid thinking_level on session/new -> rejected BEFORE POST /v1/sessions
   send(2, 'session/new', { modelId: 'claude-opus-4-1', thinkingLevel: 'low' });
   const badThinking = await next();
   assert.equal(badThinking.error.code, -32602);
   assert.match(badThinking.error.message, /Thinking level 'low' is invalid/);
   assert.equal(disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions').length, 0);
 
-  // Valid session/new succeeds
   send(3, 'session/new', { modelId: 'claude-sonnet-4-5', thinkingLevel: 'medium' });
   const ok = await next();
   const sessionId = ok.result.sessionId;
   assert.match(sessionId, /^[0-9a-f]{32}$/);
 
-  // Switching to valid model & thinking level succeeds
   send(4, 'session/set_model', { sessionId, modelId: 'claude-opus-4-1' });
   assert.deepEqual((await next()).result, {});
 
-  // Switching to invalid thinking level for opus ('low') is rejected
   send(5, 'session/set_config_option', { sessionId, configId: 'thinking_level', value: 'low' });
   const badSwitch = await next();
   assert.equal(badSwitch.error.code, -32602);
 
-  // Switching to valid thinking level ('high') succeeds
   send(6, 'session/set_config_option', { sessionId, configId: 'thinking_level', value: 'high' });
   const okSwitch = await next();
   assert.equal(okSwitch.result.configOptions.find(o => o.id === 'thinking_level').currentValue, 'high');
@@ -541,7 +521,6 @@ test('image attachments forward base64 data:image/* URIs and reject external URL
   send(1, 'session/new', {});
   const { result: { sessionId } } = await next();
 
-  // Reject external HTTPS URL, HTTP URL, file://, local path, and non-image data: URI
   for (const badUri of [
     'https://evil.example/img.png',
     'http://evil.example/img.jpg',
@@ -561,7 +540,6 @@ test('image attachments forward base64 data:image/* URIs and reject external URL
   }
   assert.equal(disp.requests.filter(r => r.path.endsWith('/attachments')).length, 0);
 
-  // Forward valid base64 data:image/png URI
   send(3, 'session/prompt', {
     sessionId,
     prompt: [
@@ -588,7 +566,6 @@ test('image attachments forward base64 data:image/* URIs and reject external URL
 });
 
 test('html_preview and html_render enforce inline-only HTML and reject external/local image URLs', { timeout: 10000 }, async t => {
-  // Unit-level checks on lib/html_sanitize.mjs
   assert.equal(validateInlineHtml(`<p>ok</p><img src="${PNG_DATA_URI}">`).ok, true);
   assert.equal(validateImageDataUri(PNG_DATA_URI).mediaType, 'image/png');
 
@@ -613,13 +590,11 @@ test('html_preview and html_render enforce inline-only HTML and reject external/
     assert.throws(() => validateInlineHtml(badPayload), /forbidden|Disallowed|inline/i);
   }
 
-  // End-to-end ACP verification through Dispatcher
   const disp = await startFakeDispatcher(t, { transport: 'unix' });
   const { send, next } = await spawnClient(t, { harness: 'codex', dispatcherUrl: disp.dispatcherUrl });
   send(1, 'session/new', {});
   const { result: { sessionId } } = await next();
 
-  // External image URL in html_preview -> blocked as failed tool_call_update
   send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-bad-external' }] });
   const badExtUpdates = [];
   while (true) {
@@ -631,7 +606,6 @@ test('html_preview and html_render enforce inline-only HTML and reject external/
   assert.equal(failedExt.status, 'failed');
   assert.match(failedExt.content[0].content.text, /External URLs are forbidden/);
 
-  // Local path in html_render -> blocked as failed tool_call_update
   send(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-bad-local' }] });
   const badLocalUpdates = [];
   while (true) {
@@ -643,7 +617,6 @@ test('html_preview and html_render enforce inline-only HTML and reject external/
   assert.equal(failedLocal.status, 'failed');
   assert.match(failedLocal.content[0].content.text, /Local file paths are forbidden/);
 
-  // Valid inline HTML with data: image -> succeeds
   send(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'html-good-inline' }] });
   const goodUpdates = [];
   while (true) {
@@ -688,14 +661,12 @@ test('P3-BUG-002 & P3-BUG-007: session/new advertises /preview command and updat
     updates.push(msg.params.update);
   }
 
-  // P3-BUG-002: /preview advertised in available_commands_update
   assert.ok(advertisedCommands.length >= 1, 'expected available_commands_update after session/new');
   assert.ok(
     advertisedCommands[0].some(c => c.name === 'preview'),
     `expected preview command in ${JSON.stringify(advertisedCommands[0])}`,
   );
 
-  // P3-BUG-007: update_steps emits ACP plan update
   const planUpdate = updates.find(u => u.sessionUpdate === 'plan');
   assert.ok(planUpdate, `expected ACP plan update in ${JSON.stringify(updates)}`);
   assert.deepEqual(planUpdate.entries, [
@@ -706,7 +677,6 @@ test('P3-BUG-002 & P3-BUG-007: session/new advertises /preview command and updat
 });
 
 test('P6-BUG-006: unreachable dispatcher surfaces connectivity error instead of opaque Model is required', { timeout: 10000 }, async t => {
-  // Bind and immediately close a local port so connections fail fast with ECONNREFUSED.
   const dead = http.createServer();
   await new Promise(resolve => dead.listen(0, '127.0.0.1', resolve));
   const { port } = dead.address();
@@ -737,14 +707,12 @@ test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, bin
   const pyPath = join(attachDir, 'att-py.py');
   writeFileSync(pyPath, 'def magic_number():\n    return 424242\n');
 
-  // Uncompressed minimal PDF
   const pdfPath = join(attachDir, 'att-pdf.pdf');
   writeFileSync(
     pdfPath,
     '%PDF-1.4\n1 0 obj << /Length 44 >> stream\nBT /F1 12 Tf 72 720 Td (PDF_MAGIC_98765) Tj ET\nendstream endobj\n%%EOF\n',
   );
 
-  // FlateDecode compressed PDF
   const compressedPdfPath = join(attachDir, 'att-zpdf.pdf');
   const streamBytes = deflateSync(Buffer.from('BT /F1 12 Tf 72 720 Td [(FLATE_) -20 (PDF_555)] TJ ET', 'utf8'));
   writeFileSync(
@@ -756,16 +724,13 @@ test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, bin
     ]),
   );
 
-  // Small binary file
   const binPath = join(attachDir, 'att-bin.bin');
   const binBytes = Buffer.from([0x4d, 0x5a, 0x00, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef]);
   writeFileSync(binPath, binBytes);
 
-  // Oversized binary file (> 192 KiB)
   const hugePath = join(attachDir, 'att-huge.bin');
   writeFileSync(hugePath, Buffer.alloc(210 * 1024, 0x00));
 
-  // Secret outside attachments dir + symlink inside attachments dir pointing outside
   const secretPath = join(outsideDir, 'secret.txt');
   writeFileSync(secretPath, 'TOP_SECRET_LEAK_TOKEN');
   const symlinkPath = join(attachDir, 'escape.txt');
@@ -844,23 +809,17 @@ test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, bin
   assert.ok(invReq, 'expected POST /invocations');
   const sentPrompt = invReq.body.prompt;
 
-  // Unreachable host paths for valid attachments must be replaced, not forwarded
   assert.doesNotMatch(sentPrompt, new RegExp(pyPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(sentPrompt, new RegExp(pdfPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(sentPrompt, new RegExp(compressedPdfPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(sentPrompt, new RegExp(binPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(sentPrompt, new RegExp(hugePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
-  // .py text content is inlined
   assert.match(sentPrompt, /def magic_number\(\):\n    return 424242/);
-  // Uncompressed + FlateDecode PDFs have extracted text inlined
   assert.match(sentPrompt, /PDF_MAGIC_98765/);
   assert.match(sentPrompt, /FLATE_PDF_555/);
-  // Small binary is base64-encoded (not raw NUL bytes)
   assert.match(sentPrompt, new RegExp(binBytes.toString('base64').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  // Oversized binary is rejected cleanly with status="too_large"
   assert.match(sentPrompt, /name="huge\.bin"[^>]*status="too_large"/);
-  // Security poka-yoke: neither symlink escape nor outside path is ever read
   assert.doesNotMatch(sentPrompt, /TOP_SECRET_LEAK_TOKEN/);
 });
 

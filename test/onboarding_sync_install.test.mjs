@@ -32,7 +32,6 @@ test('extractGithubSlug and parseGitRemoteFromCwd handle HTTPS, SSH, and worktre
   );
   assert.equal(parseGitRemoteFromCwd(repoDir), 'puma/puma');
 
-  // Worktree pointer via .git file + commondir
   const wtGitDir = join(repoDir, '.git', 'worktrees', 'feat');
   mkdirSync(wtGitDir, { recursive: true });
   writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
@@ -41,7 +40,6 @@ test('extractGithubSlug and parseGitRemoteFromCwd handle HTTPS, SSH, and worktre
   writeFileSync(join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`);
   assert.equal(parseGitRemoteFromCwd(wtDir), 'puma/puma');
 
-  // Non-git directory returns null
   const plainDir = join(tmp, 'plain');
   mkdirSync(plainDir, { recursive: true });
   assert.equal(parseGitRemoteFromCwd(plainDir), null);
@@ -105,7 +103,6 @@ test('syncProjects and --sync-projects create zero-code workspace stubs from Dis
 
   assert.equal(existsSync(join(t3Home, 'gh', 'puma', 'puma')), true);
 
-  // Also test direct library call
   const direct = await syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home });
   assert.equal(direct.syncedGhSlugs.length, 1);
 });
@@ -147,7 +144,6 @@ test('--install merges providerInstances into T3 userdata/settings.json without 
   assert.equal(merged.providerInstances.ap_claude.displayName, 'Agent Plane Claude');
   assert.equal(merged.providerInstances.ap_agy.displayName, 'Agent Plane agy');
 
-  // Direct helper check
   const updated = installProviderSettings({
     settingsPath,
     providerInstances: { extra: { enabled: true } },
@@ -192,7 +188,6 @@ test('ap-t3 routes a local git checkout via .git/config remote.origin.url even w
   const { privateKey } = generateKeyPairSync('ed25519');
   writeFileSync(join(clientHome, 'operator-private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
   writeFileSync(join(clientHome, 'operator.token'), 'tok\n');
-  // Intentionally omit repository and project in client.json!
   writeFileSync(join(clientHome, 'client.json'), JSON.stringify({
     dispatcher_url: `http://127.0.0.1:${port}`,
     broker_id: 'broker-1',
@@ -266,7 +261,6 @@ test('BUG-012: installProviderSettings enables pi provider with usageAccess=allo
   assert.equal(merged.providerInstances.antigravity.enabled, false);
   assert.equal(merged.providerInstances.antigravity.usageAccess, 'allowed');
 
-  // Respects explicit user denial
   writeFileSync(settingsPath, JSON.stringify({ providerInstances: { pi: { driver: 'pi', enabled: true, usageAccess: 'denied' } } }), 'utf8');
   const denied = installProviderSettings({
     settingsPath,

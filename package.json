@@ -10,6 +10,7 @@
     "test": "node --test",
     "test:e2e": "node script/run_t3_e2e.mjs",
     "test:contracts": "node --test test/blackbox_t3.test.mjs",
+    "lint:comments": "ruby script/lint_comments.rb",
     "bundle": "node tools/bundle.mjs"
   }
 }

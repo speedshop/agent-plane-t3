@@ -159,13 +159,11 @@ describe('presentBackendError and deriveThreadTitle', () => {
     ].join('\n');
     assert.equal(deriveThreadTitle(btwPrompt), '[QA] Reply with BTW_OK_AG');
 
-    // Never leak internal handoff boilerplate even if User message: is absent
     assert.equal(
       deriveThreadTitle('Context handoff (full_thread_summary):\nProvider context handoff. Thread: abc'),
       null,
     );
 
-    // SWARM2-004: cross-harness handoff on an existing thread (no side-chat marker) must return null so existing title is preserved
     const crossHarnessHandoff = [
       '## T3 Code interaction mode: Default',
       '',
