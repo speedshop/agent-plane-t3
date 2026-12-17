@@ -319,6 +319,7 @@ if (!target.configured && !E2E_REQUIRED) {
               resume: {},
               close: {},
               delete: {},
+              fork: {},
             });
             assert.ok(Array.isArray(initRes.result.authMethods));
 
