@@ -366,3 +366,107 @@ test('promptDispatcher exits immediately on cancel during reconnect backoff', { 
   assert.ok(Date.now() - startedAt < 1_000, 'should exit promptly on cancel during reconnect backoff');
   assert.equal(streamAttempts, 1);
 });
+
+test('promptDispatcher resets inactivity watchdog on SSE activity so long active turns do not time out', { timeout: 10000 }, async t => {
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess5/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_5' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess5/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      res.write(`data: ${JSON.stringify({ sequence: 1, type: 'text_delta', delta: 'part1 ' })}\n\n`);
+      setTimeout(() => {
+        if (!res.destroyed) res.write(': keepalive\n\n');
+      }, 120);
+      setTimeout(() => {
+        if (!res.destroyed) res.write(`data: ${JSON.stringify({ sequence: 2, type: 'text_delta', delta: 'part2' })}\n\n`);
+      }, 240);
+      setTimeout(() => {
+        if (!res.destroyed) {
+          res.write(`data: ${JSON.stringify({ sequence: 3, type: 'invocation_complete', stop_reason: 'end_turn' })}\n\n`);
+          res.end();
+        }
+      }, 360);
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess5/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const chunks = [];
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+  const result = await promptDispatcher(
+    { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 220 },
+    'sess5',
+    { message: 'long task', model: 'pi-sonnet' },
+    update => {
+      if (update.sessionUpdate === 'agent_message_chunk') chunks.push(update.content.text);
+    },
+    cancel.signal,
+    disconnect.signal,
+  );
+
+  assert.deepEqual(result, { stopReason: 'end_turn' });
+  assert.equal(chunks.join(''), 'part1 part2');
+});
+
+test('promptDispatcher cancels backend invocation when inactivity watchdog fires on a silent stream', { timeout: 10000 }, async t => {
+  let cancelCount = 0;
+  let openRes = null;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess6/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_6' }));
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess6/invocations/inv_6/cancel') {
+      cancelCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess6/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      openRes = res;
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  t.after(() => {
+    openRes?.destroy();
+  });
+
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+  const startedAt = Date.now();
+
+  await assert.rejects(
+    promptDispatcher(
+      { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 200 },
+      'sess6',
+      { message: 'silent task', model: 'pi-sonnet' },
+      () => {},
+      cancel.signal,
+      disconnect.signal,
+    ),
+    err => err instanceof ProtocolError && /timed out/i.test(err.message),
+  );
+
+  assert.ok(Date.now() - startedAt < 2_000, 'should abort promptly after streamIdleTimeoutMs');
+  // Allow the async fire-and-forget cancelInvocation request to complete on loopback
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(cancelCount, 1, 'expected backend invocation to be cancelled instead of orphaned');
+});
