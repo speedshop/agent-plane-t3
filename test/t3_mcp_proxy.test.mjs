@@ -138,6 +138,34 @@ describe('presentBackendError and deriveThreadTitle', () => {
     assert.equal(deriveThreadTitle('[Attached image]'), null);
   });
 
+  test('SWARM2-003: deriveThreadTitle strips /btw Context handoff and side-chat wrapper to use the user message', () => {
+    const btwPrompt = [
+      '## T3 Code interaction mode: Default',
+      '',
+      'Prefer making reasonable assumptions and carrying out the user\'s request. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.',
+      '',
+      'Context handoff (full_thread_summary):',
+      'Provider context handoff. Thread: 18b1d0e5-c183-4556-ac50-cd31015e22bd. Covered app runs: 1-4.',
+      '',
+      '[Historical user; user_message; thread=18b1d0e5-c183-4556-ac50-cd31015e22bd]',
+      'Earlier prompt that should not become the side-chat title',
+      '',
+      'You are in a side chat beside the main thread. The main thread may still be running in the same worktree.',
+      '',
+      'Use t3_thread_read on thread 18b1d0e5-c183-4556-ac50-cd31015e22bd to see the main thread\'s live state.',
+      '',
+      'User message:',
+      '[QA] Reply with BTW_OK_AG',
+    ].join('\n');
+    assert.equal(deriveThreadTitle(btwPrompt), '[QA] Reply with BTW_OK_AG');
+
+    // Never leak internal handoff boilerplate even if User message: is absent
+    assert.equal(
+      deriveThreadTitle('Context handoff (full_thread_summary):\nProvider context handoff. Thread: abc'),
+      null,
+    );
+  });
+
   test('P3-BUG-008: T3McpProxy coerces stringified integer height on html_render and width on html_preview', () => {
     const proxy = new T3McpProxy({ endpoint: 'http://127.0.0.1:9999/mcp', token: 'tok' });
     const renderArgs = proxy.sanitizeArguments('html_render', {
