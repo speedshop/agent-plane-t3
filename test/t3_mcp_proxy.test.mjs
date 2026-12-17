@@ -164,6 +164,20 @@ describe('presentBackendError and deriveThreadTitle', () => {
       deriveThreadTitle('Context handoff (full_thread_summary):\nProvider context handoff. Thread: abc'),
       null,
     );
+
+    // SWARM2-004: cross-harness handoff on an existing thread (no side-chat marker) must return null so existing title is preserved
+    const crossHarnessHandoff = [
+      '## T3 Code interaction mode: Default',
+      '',
+      'Treat this mode as active until T3 Code supplies a different interaction-mode instruction.',
+      '',
+      'Context handoff (full_thread_summary):',
+      'Provider context handoff. Thread: ba71b321-3d1d-480d-9db4-990a381d13cc. Covered app runs: 1-1.',
+      '',
+      'User message:',
+      '[QA] Read qa_pi.txt and reply ONLY with its content plus _SWITCHED.',
+    ].join('\n');
+    assert.equal(deriveThreadTitle(crossHarnessHandoff), null);
   });
 
   test('P3-BUG-008: T3McpProxy coerces stringified integer height on html_render and width on html_preview', () => {
