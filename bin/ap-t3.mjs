@@ -596,6 +596,8 @@ async function invoke(method, params) {
         t3ThreadId: extractT3ThreadId(params),
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
+        explicitModel: Boolean(params.modelId ?? params.model),
+        explicitThinking: Boolean(params.thinkingLevel ?? params.thinking_level),
         target: resolvedTarget,
         skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
         cursor: { lastSequence: 0 },
@@ -725,6 +727,8 @@ async function invoke(method, params) {
       thinkingLevel: requestedThinking,
       repository: resolvedTarget.repository,
       project: resolvedTarget.project,
+      compartment: resolvedTarget.compartment,
+      policyRevision: resolvedTarget.policyRevision,
       template: resolvedTarget.template,
     });
     validateId(forked.session_id);
@@ -793,6 +797,17 @@ async function invoke(method, params) {
       await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
       session.modelId = nextModel;
       session.thinkingLevel = nextThinking;
+      session.explicitModel = true;
+      if (session.t3ThreadId && session.dispatcherSessionId) {
+        recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+          dispatcherSessionId: session.dispatcherSessionId,
+          harness: session.harness ?? harness,
+          harnessId: session.harnessId ?? null,
+          modelId: session.modelId,
+          thinkingLevel: session.thinkingLevel,
+          target: session.target ?? defaultTarget,
+        });
+      }
       return {};
     }
     case 'session/set_config_option': {
@@ -817,6 +832,17 @@ async function invoke(method, params) {
         await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
         session.modelId = nextModel;
         session.thinkingLevel = nextThinking;
+        session.explicitModel = true;
+        if (session.t3ThreadId && session.dispatcherSessionId) {
+          recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+            dispatcherSessionId: session.dispatcherSessionId,
+            harness: session.harness ?? harness,
+            harnessId: session.harnessId ?? null,
+            modelId: session.modelId,
+            thinkingLevel: session.thinkingLevel,
+            target: session.target ?? defaultTarget,
+          });
+        }
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       if (params.configId === 'thinking_level') {
@@ -826,6 +852,17 @@ async function invoke(method, params) {
         }
         await validateSelection(session.modelId, nextThinking, target, sessionCatalog, sessionHarness);
         session.thinkingLevel = nextThinking;
+        session.explicitThinking = true;
+        if (session.t3ThreadId && session.dispatcherSessionId) {
+          recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+            dispatcherSessionId: session.dispatcherSessionId,
+            harness: session.harness ?? harness,
+            harnessId: session.harnessId ?? null,
+            modelId: session.modelId,
+            thinkingLevel: session.thinkingLevel,
+            target: session.target ?? defaultTarget,
+          });
+        }
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       throw new ProtocolError('Unsupported option');
@@ -988,6 +1025,8 @@ async function invoke(method, params) {
                 thinkingLevel: session.thinkingLevel,
                 repository: target.repository,
                 project: target.project,
+                compartment: target.compartment,
+                policyRevision: target.policyRevision,
                 template: target.template,
                 signal: cancel.signal,
               });
@@ -1003,6 +1042,12 @@ async function invoke(method, params) {
               createdFreshSession = true;
               session.created = true;
             } else if (handoffInfo?.kind === 'fork' && registrySource?.dispatcherSessionId) {
+              if (!session.explicitModel && registrySource.harness === sessionHarness && registrySource.modelId) {
+                session.modelId = registrySource.modelId;
+              }
+              if (!session.explicitThinking && registrySource.harness === sessionHarness && registrySource.thinkingLevel) {
+                session.thinkingLevel = registrySource.thinkingLevel;
+              }
               try {
                 const forked = await forkSession(dispatcherConfig, registrySource.dispatcherSessionId, {
                   harness: sessionHarness,
@@ -1010,6 +1055,8 @@ async function invoke(method, params) {
                   thinkingLevel: session.thinkingLevel,
                   repository: target.repository,
                   project: target.project,
+                  compartment: target.compartment,
+                  policyRevision: target.policyRevision,
                   template: target.template,
                   signal: cancel.signal,
                 });
@@ -1085,6 +1132,8 @@ async function invoke(method, params) {
                 dispatcherSessionId: effectiveSessionId,
                 harness: session.harness ?? sessionHarness,
                 harnessId: session.harnessId ?? null,
+                modelId: session.modelId,
+                thinkingLevel: session.thinkingLevel,
                 target,
               });
             }

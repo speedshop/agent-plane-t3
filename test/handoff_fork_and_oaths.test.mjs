@@ -621,4 +621,17 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
     sideUpdates.filter(u => u.sessionUpdate === 'session_info_update').map(u => u.title),
     ['Explain how the auth middleware works'],
   );
+
+  // 3. Same-harness cross-process /btw inherits parent thread's non-default modelId & thinkingLevel.
+  piClient.send(4, 'session/set_config_option', { sessionId: srcSid, configId: 'model', value: 'claude-sonnet-5-5' });
+  await piClient.next();
+  const piSideClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  piSideClient.send(1, 'session/new', {});
+  const { result: { sessionId: piSideSid } } = await piSideClient.next();
+  piSideClient.send(2, 'session/prompt', { sessionId: piSideSid, prompt: [{ type: 'text', text: sideChatPrompt }] });
+  while ((await piSideClient.next()).id !== 2) {}
+  const piForkPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/fork`);
+  assert.equal(piForkPosts.length, 3);
+  assert.equal(piForkPosts[2].body.harness, 'pi');
+  assert.equal(piForkPosts[2].body.model, 'claude-sonnet-5-5');
 });
