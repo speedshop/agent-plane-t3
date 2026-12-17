@@ -6,6 +6,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  cancelActiveInvocations,
   createSession,
   deleteSession,
   discoverModels,
@@ -659,19 +660,25 @@ async function invoke(method, params) {
     const sessionCatalog = await refreshCatalog(target, sessionHarness);
     const incomingThreadId = extractT3ThreadId(params);
     if (!existing) {
+      const registryEntry = incomingThreadId ? lookupThreadSession(threadRegistryPath, incomingThreadId) : null;
+      const useRegistry = Boolean(
+        registryEntry?.dispatcherSessionId &&
+        (!registryEntry.harness || registryEntry.harness === sessionHarness),
+      );
+      const resolvedDispatcherSessionId = useRegistry ? registryEntry.dispatcherSessionId : sessionId;
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
       const resumedSession = {
         mode: dispatcherConfig ? 'dispatcher' : 'ap',
-        dispatcherSessionId: sessionId,
+        dispatcherSessionId: resolvedDispatcherSessionId,
         created: true,
         hasCompletedTurn: true,
         harness: sessionHarness,
-        harnessId: null,
+        harnessId: useRegistry ? (registryEntry.harnessId ?? null) : null,
         sandboxId: null,
         sandboxEndpointId: null,
         t3ThreadId: incomingThreadId,
-        modelId: defaultEntry?.modelId,
-        thinkingLevel: defaultEntry?.defaultThinkingLevel,
+        modelId: (useRegistry && registryEntry.modelId) ? registryEntry.modelId : defaultEntry?.modelId,
+        thinkingLevel: (useRegistry && registryEntry.thinkingLevel) ? registryEntry.thinkingLevel : defaultEntry?.defaultThinkingLevel,
         target: {
           project: sessionCatalog.project ?? target.project,
           repository: target.repository,
@@ -687,9 +694,11 @@ async function invoke(method, params) {
       sessions.set(sessionId, resumedSession);
       if (dispatcherConfig && incomingThreadId) {
         recordThreadSession(threadRegistryPath, incomingThreadId, {
-          dispatcherSessionId: sessionId,
+          dispatcherSessionId: resolvedDispatcherSessionId,
           harness: sessionHarness,
-          harnessId: null,
+          harnessId: resumedSession.harnessId,
+          modelId: resumedSession.modelId,
+          thinkingLevel: resumedSession.thinkingLevel,
           target: resumedSession.target,
         });
       }
@@ -964,7 +973,13 @@ async function invoke(method, params) {
       };
     }
     case 'session/cancel':
-      session.active?.cancel.abort();
+      if (session.active) {
+        session.active.cancel.abort();
+      } else if (session.mode === 'dispatcher' && session.created !== false) {
+        await cancelActiveInvocations(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
+          signal: disconnect.signal,
+        }).catch(() => {});
+      }
       return {};
     case 'session/close':
       if (session.active) {

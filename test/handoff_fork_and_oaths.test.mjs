@@ -75,6 +75,7 @@ async function startMockDispatcher(t, {
   onInvocation,
   onHandoff,
   onFork,
+  onListInvocations,
   rejectModel,
 } = {}) {
   const requests = [];
@@ -183,9 +184,22 @@ async function startMockDispatcher(t, {
     }
 
     const invMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations$/.exec(parsed.pathname);
+    if (req.method === 'GET' && invMatch) {
+      const list = typeof onListInvocations === 'function' ? onListInvocations(invMatch[1]) : [];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocations: list }));
+      return;
+    }
     if (req.method === 'POST' && invMatch) {
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ invocation_id: `inv-${requests.length}` }));
+      return;
+    }
+
+    const cancelInvMatch = /^\/v1\/sessions\/([0-9a-f]{32})\/invocations\/([^/]+)\/cancel$/.exec(parsed.pathname);
+    if (req.method === 'POST' && cancelInvMatch) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: cancelInvMatch[2], status: 'cancelled' }));
       return;
     }
 
@@ -614,4 +628,72 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
   assert.equal(piForkPosts.length, 3);
   assert.equal(piForkPosts[2].body.harness, 'pi');
   assert.equal(piForkPosts[2].body.model, 'claude-sonnet-5-5');
+});
+
+test('SWARM5-004: session/resume + session/cancel after restart resolves thread-registry dispatcherSessionId and cancels orphaned invocations', { timeout: 10000 }, async t => {
+  const orphanInvId = 'deadbeef'.repeat(4);
+  const cancelledIds = [];
+  const disp = await startMockDispatcher(t, {
+    onListInvocations: sid => (
+      sid === FORKED_SESSION_ID && cancelledIds.length === 0
+        ? [{ invocation_id: orphanInvId, status: 'running' }]
+        : []
+    ),
+  });
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const sideThreadId = 'thread-swarm5-004-side';
+
+  const first = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  first.send(1, 'session/new', { _meta: { t3ThreadId: 'thread-swarm5-004-main' } });
+  const { result: { sessionId: mainSid } } = await first.next();
+  first.send(2, 'session/prompt', { sessionId: mainSid, prompt: [{ type: 'text', text: 'hello main' }] });
+  while ((await first.next()).id !== 2) {}
+
+  const sideBefore = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  sideBefore.send(1, 'session/new', { _meta: { t3ThreadId: sideThreadId } });
+  const { result: { sessionId: draftSideSid } } = await sideBefore.next();
+  const sidePrompt = [
+    'Context handoff (full_thread_summary):',
+    'Provider context handoff. Thread: thread-swarm5-004-main. Covered app runs: 1-1.',
+    '',
+    'You are in a side chat beside the main thread.',
+    '',
+    'User message:',
+    'What is 6 * 7?',
+  ].join('\n');
+  sideBefore.send(2, 'session/prompt', { sessionId: draftSideSid, prompt: [{ type: 'text', text: sidePrompt }] });
+  while ((await sideBefore.next()).id !== 2) {}
+
+  const resumed = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  resumed.send(1, 'session/resume', { sessionId: draftSideSid, _meta: { t3ThreadId: sideThreadId } });
+  const resumeResp = await resumed.next();
+  assert.equal(resumeResp.id, 1);
+
+  resumed.send(2, 'session/cancel', { sessionId: draftSideSid });
+  const cancelResp = await resumed.next();
+  assert.equal(cancelResp.id, 2);
+
+  resumed.send(3, 'session/prompt', { sessionId: draftSideSid, prompt: [{ type: 'text', text: 'Continue after restart' }] });
+  while (true) {
+    const msg = await resumed.next();
+    if (msg.id === 3) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+  }
+
+  const cancelReqs = disp.requests.filter(
+    r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations/${orphanInvId}/cancel`,
+  );
+  assert.equal(cancelReqs.length, 1, 'expected orphaned running invocation on FORKED_SESSION_ID to be cancelled');
+
+  const resumedInvPosts = disp.requests.filter(
+    r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations`,
+  );
+  assert.equal(resumedInvPosts.length, 2, 'expected resumed prompt to target FORKED_SESSION_ID, not draftSideSid');
+  assert.equal(
+    disp.requests.filter(r => r.path.includes(draftSideSid)).length,
+    0,
+    'resumed side-chat must not call Dispatcher with local draftSideSid',
+  );
 });
