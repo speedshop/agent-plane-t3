@@ -597,6 +597,7 @@ async function invoke(method, params) {
         modelId: requestedModel,
         thinkingLevel: requestedThinking,
         target: resolvedTarget,
+        skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
         cursor: { lastSequence: 0 },
         t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
         titleEmitted: false,
@@ -648,6 +649,7 @@ async function invoke(method, params) {
           compartment: sessionCatalog.compartment ?? target.compartment,
           policyRevision: sessionCatalog.policyRevision ?? target.policyRevision,
         },
+        skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
         cursor: { lastSequence: 0 },
         t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
         titleEmitted: true,
@@ -743,6 +745,7 @@ async function invoke(method, params) {
       modelId: requestedModel,
       thinkingLevel: requestedThinking,
       target: resolvedTarget,
+      skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
       cursor: { lastSequence: 0 },
       // Fresh thread-scoped proxy only — never inherit parent thread's T3 MCP credentials or grants.
       t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
@@ -1174,19 +1177,25 @@ async function dispatch(request) {
     if (method === 'session/new' || method === 'session/resume' || method === 'session/fork') {
       const advertisedSessionId = method === 'session/resume' ? params?.sessionId : result?.sessionId;
       if (typeof advertisedSessionId === 'string' && advertisedSessionId.length > 0) {
+        const sessionSkills = sessions.get(advertisedSessionId)?.skills ?? catalog.skills ?? [];
+        const availableCommands = [
+          {
+            name: 'preview',
+            description: 'Show or revoke a preview URL for a sandbox port',
+            input: { hint: 'PORT (1024-65535) or revoke PREVIEW_ID' },
+          },
+          ...sessionSkills.map(skill => ({
+            name: `$${skill.name}`,
+            description: skill.description || `Invoke the ${skill.name} skill`,
+          })),
+        ];
         send({
           method: 'session/update',
           params: {
             sessionId: advertisedSessionId,
             update: {
               sessionUpdate: 'available_commands_update',
-              availableCommands: [
-                {
-                  name: 'preview',
-                  description: 'Show or revoke a preview URL for a sandbox port',
-                  input: { hint: 'PORT (1024-65535) or revoke PREVIEW_ID' },
-                },
-              ],
+              availableCommands,
             },
           },
         });

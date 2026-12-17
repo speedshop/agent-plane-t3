@@ -60,7 +60,7 @@ function readBody(req) {
   });
 }
 
-async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'secret-op-token', streamMode = 'sse' } = {}) {
+async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'secret-op-token', streamMode = 'sse', skills } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ap-disp-'));
   const requests = [];
   const activeStreams = new Map();
@@ -91,7 +91,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(entry));
+      res.end(JSON.stringify(skills ? { ...entry, skills } : entry));
       return;
     }
 
@@ -862,4 +862,35 @@ test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, bin
   assert.match(sentPrompt, /name="huge\.bin"[^>]*status="too_large"/);
   // Security poka-yoke: neither symlink escape nor outside path is ever read
   assert.doesNotMatch(sentPrompt, /TOP_SECRET_LEAK_TOKEN/);
+});
+
+test('SWARM4-014: advertises catalog skills from Dispatcher /v1/models as $-prefixed ACP available_commands_update', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, {
+    transport: 'http',
+    skills: [
+      { name: 'grill-me', description: 'A relentless interview to sharpen a plan or design.' },
+      { name: 'pr', description: 'Use when writing a PR body.' },
+    ],
+  });
+  const { send, next, advertisedCommands } = await spawnClient(t, {
+    harness: 'pi',
+    dispatcherUrl: disp.dispatcherUrl,
+  });
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) break;
+  }
+
+  assert.ok(advertisedCommands.length >= 1, 'expected available_commands_update after session/new');
+  const names = advertisedCommands[0].map(c => c.name);
+  assert.ok(names.includes('preview'), `expected preview in ${JSON.stringify(names)}`);
+  assert.ok(names.includes('$grill-me'), `expected $grill-me in ${JSON.stringify(names)}`);
+  assert.ok(names.includes('$pr'), `expected $pr in ${JSON.stringify(names)}`);
+  const grillCmd = advertisedCommands[0].find(c => c.name === '$grill-me');
+  assert.equal(grillCmd.description, 'A relentless interview to sharpen a plan or design.');
 });
