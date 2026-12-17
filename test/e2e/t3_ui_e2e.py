@@ -130,7 +130,7 @@ class T3CodeE2ETest(unittest.TestCase):
         cls.t3_home.mkdir(parents=True, mode=0o700)
         cls.client_home = prepare_client_home(cls.tmp_root)
 
-        # Disable T3's built-in local providers (matching production t3-server)
+        # EXTERNAL: Disable T3's built-in local providers (matching production t3-server)
         # so every thread talks exclusively to Agent Plane via ap-t3.
         # Keep the built-in `pi` instance enabled with a nonexistent binary and
         # `usageAccess: "allowed"` so T3's `piUsageReader` scans the Pi-format
@@ -168,7 +168,6 @@ class T3CodeE2ETest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Install real ap-t3 providers & sync projects from real Dispatcher.
         subprocess.run(
             [
                 "node",
@@ -207,12 +206,10 @@ class T3CodeE2ETest(unittest.TestCase):
         )
         cls.primary_project_dir = Path(cls.primary_project["path"])
 
-        # Unauthorized repository stub for BUG-015 UX verification.
         cls.unauth_repo = "nonexistent-qa-org-xyz/private-secret-repo"
         cls.unauth_project_dir = cls.t3_home / "gh" / "nonexistent-qa-org-xyz" / "private-secret-repo"
         cls.unauth_project_dir.mkdir(parents=True, exist_ok=True)
 
-        # Boot real T3 Code server (`t3 serve --mode web`) in isolated home.
         cls.port = find_free_port()
         cls.base_url = f"http://127.0.0.1:{cls.port}"
         cls.stdout_lines: list[str] = []
@@ -254,7 +251,6 @@ class T3CodeE2ETest(unittest.TestCase):
         cls.page = cls.context.new_page()
         cls.page.set_default_timeout(E2E_TIMEOUT_MS)
 
-        # Pair browser session with real T3 server and dismiss welcome onboarding.
         cls.page.goto(cls.pair_url, wait_until="networkidle", timeout=30000)
         cls._wait_until_past_pairing()
         start_btn = cls.page.get_by_role("button", name="Start")
@@ -443,17 +439,12 @@ class T3CodeE2ETest(unittest.TestCase):
     def test_04_usage_dashboard_renders_and_verifies_real_harness_turn_when_enabled(self):
         """Usage screen renders cleanly; with real harnesses enabled, verifies streamed reply, sandbox bash, html_preview, and Usage."""
         if REAL_HARNESS_ENABLED:
-            # Reuse the active authorized `scratch` thread opened in test_02 (after read-only /preview in test_03).
-            # Every assertion waits for output that does NOT appear in the user prompt text itself.
-            # 1. Streamed text completion through real smolvm harness + model-gateway + Broker.
             self._submit_prompt("SCRIPT_ECHO_MODEL")
             self._wait_for_body_text("SCRIPTED_MODEL:", timeout_sec=120.0)
 
-            # 2. Real on-demand smolvm sandbox bash execution (evaluates arithmetic inside microVM).
             self._submit_prompt("SCRIPT_SANDBOX_BASH:printf 'T3_SBX_%s\\n' $((21 + 21))")
             self._wait_for_body_text("T3_SBX_42", timeout_sec=180.0)
 
-            # 3. Real html_preview through real mcp-gateway -> Dispatcher /mcp/t3 -> ap-t3 -> real T3 local MCP server.
             self._submit_prompt(
                 'SCRIPT_HTML_PREVIEW:QA Preview|<div class="ok"><h1>T3_PREVIEW_OK</h1>'
                 '<img src="data:image/png;base64,iVBORw0KGgo="></div>'
@@ -466,7 +457,6 @@ class T3CodeE2ETest(unittest.TestCase):
             )
             self.assertNotIn("External URLs are forbidden", preview_body)
 
-            # Wait for the turn to settle so ap-t3 flushes usage logs on invocation_complete.
             self.page.locator("button[aria-label='Submit message']").first.wait_for(
                 state="visible", timeout=30000
             )

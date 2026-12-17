@@ -336,10 +336,8 @@ describe('thread_registry helpers', () => {
       const regPath = join(dir, 't3-threads.json');
       recordThreadSession(regPath, 'thread-1', { dispatcherSessionId: SOURCE_SESSION_ID, harness: 'pi' });
       assert.equal(lookupThreadSession(regPath, 'thread-1')?.dispatcherSessionId, SOURCE_SESSION_ID);
-      // Mismatched session ID must not erase a newer session
       removeThreadSession(regPath, 'thread-1', FORKED_SESSION_ID);
       assert.equal(lookupThreadSession(regPath, 'thread-1')?.dispatcherSessionId, SOURCE_SESSION_ID);
-      // Matching session ID removes it
       removeThreadSession(regPath, 'thread-1', SOURCE_SESSION_ID);
       assert.equal(lookupThreadSession(regPath, 'thread-1'), null);
     } finally {
@@ -386,7 +384,6 @@ test('T3-SAFE-UI-TOOLS: allows all 7 safe thread-scoped tools, strips cross-thre
     }
   }
 
-  // Only the 7 allowed calls reached T3 MCP, with cross-thread keys stripped.
   assert.deepEqual(
     mcp.toolCalls.map(c => c.name),
     [
@@ -407,7 +404,6 @@ test('T3-SAFE-UI-TOOLS: allows all 7 safe thread-scoped tools, strips cross-thre
     assert.equal('environment_id' in call.arguments, false);
   }
 
-  // Disallowed calls (c8 mutating t3_queue, c9 t3_thread_create) returned errors to Dispatcher.
   const byId = new Map(disp.clientToolCompletions.map(c => [c.callId, c.body]));
   assert.match(byId.get('c8').error, /not allowed/i);
   assert.match(byId.get('c9').error, /not allowed/i);
@@ -423,7 +419,6 @@ test('T3-TITLES-ATTACHMENTS-USAGE: emits session_info_update without extra think
   const disp = await startMockDispatcher(t);
   const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
 
-  // Interactive client gets derived title + usage log sync with only 1 invocation (no extra thinking call).
   const { send, next } = await spawnClient(t, {
     home,
     apNoop,
@@ -455,7 +450,6 @@ test('T3-TITLES-ATTACHMENTS-USAGE: emits session_info_update without extra think
   assert.equal(usageLines[1].usage.input, 400);
   assert.equal(usageLines[1].usage.output, 120);
 
-  // Non-interactive hidden title generator client cannot start a session or trigger thinking.
   const hidden = await spawnClient(t, { home, apNoop, harness: 'claude', clientName: 't3-hidden-title' });
   hidden.send(1, 'session/new', {});
   const { result: { sessionId: hiddenSid } } = await hidden.next();
@@ -473,11 +467,9 @@ test('T3-IN-PLACE-HANDOFF: direct ACP session/handoff swaps harness in place pre
   send(1, 'session/new', {});
   const { result: { sessionId } } = await next();
 
-  // First turn materializes the session on Pi with SANDBOX_ID.
   send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Write qa_pi.txt' }] });
   while ((await next()).id !== 2) {}
 
-  // In-place handoff from pi -> claude on the same session.
   send(3, 'session/handoff', { sessionId, targetHarness: 'claude', modelId: 'claude-sonnet-5-5', thinkingLevel: 'high' });
   const handoffRes = await next();
   assert.equal(handoffRes.id, 3);
@@ -495,7 +487,6 @@ test('T3-IN-PLACE-HANDOFF: direct ACP session/handoff swaps harness in place pre
     thinking_level: 'high',
   });
 
-  // Subsequent turn continues on the same session ID with the new model.
   send(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Read qa_pi.txt' }] });
   while ((await next()).id !== 4) {}
   const invPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/invocations`);
@@ -509,14 +500,12 @@ test('T3-IN-PLACE-HANDOFF: cross-process T3 provider handoff swaps harness in pl
   const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
   const t3ThreadId = 'ba71b321-3d1d-480d-9db4-990a381d13cc';
 
-  // Process 1: ap-t3 --harness pi creates SOURCE_SESSION_ID for t3ThreadId.
   const piClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
   piClient.send(1, 'session/new', { threadId: t3ThreadId });
   const { result: { sessionId: piSid } } = await piClient.next();
   piClient.send(2, 'session/prompt', { sessionId: piSid, prompt: [{ type: 'text', text: 'Create file in sandbox' }] });
   while ((await piClient.next()).id !== 2) {}
 
-  // Process 2: ap-t3 --harness claude receives T3's provider context handoff prompt for the same t3ThreadId.
   const claudeClient = await spawnClient(t, { home, apNoop, harness: 'claude' });
   claudeClient.send(1, 'session/new', { threadId: t3ThreadId });
   const { result: { sessionId: claudeSid } } = await claudeClient.next();
@@ -541,14 +530,12 @@ test('T3-IN-PLACE-HANDOFF: cross-process T3 provider handoff swaps harness in pl
     claudeUpdates.push(msg.params.update);
   }
 
-  // Must have called POST /v1/sessions/:id/handoff instead of creating a second session.
   const createPosts = disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions');
   assert.equal(createPosts.length, 1, 'provider handoff must not create a second Agent Plane session');
   const handoffPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/handoff`);
   assert.equal(handoffPosts.length, 1);
   assert.equal(handoffPosts[0].body.target_harness, 'claude');
 
-  // Must preserve existing thread title (no session_info_update clobber).
   assert.deepEqual(claudeUpdates.filter(u => u.sessionUpdate === 'session_info_update'), []);
 });
 
@@ -561,7 +548,6 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
   const piClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
   assert.deepEqual(piClient.init.agentCapabilities.sessionCapabilities.fork, {});
 
-  // Create source session on Pi with T3 MCP server.
   piClient.send(1, 'session/new', {
     threadId: t3ThreadId,
     mcpServers: [{ name: 't3-code', type: 'http', url: mcp.endpoint, headers: [{ name: 'Authorization', value: mcp.authorization }] }],
@@ -570,7 +556,6 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
   piClient.send(2, 'session/prompt', { sessionId: srcSid, prompt: [{ type: 'text', text: 'Initial context' }] });
   while ((await piClient.next()).id !== 2) {}
 
-  // 1. Direct ACP session/fork launches an isolated session with sandboxEndpointId: null and seededEntries.
   piClient.send(3, 'session/fork', { sessionId: srcSid, harness: 'claude', modelId: 'claude-sonnet-5-5' });
   const forkRes = await piClient.next();
   assert.equal(forkRes.id, 3);
@@ -585,7 +570,6 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
   assert.equal(forkPost.body.harness, 'claude');
   assert.equal(forkPost.body.model, 'claude-sonnet-5-5');
 
-  // 2. Cross-process /btw side-chat prompt triggers fork (NOT handoff) into a fresh isolated session.
   const codexClient = await spawnClient(t, { home, apNoop, harness: 'codex' });
   codexClient.send(1, 'session/new', {});
   const { result: { sessionId: sideSid } } = await codexClient.next();
@@ -612,17 +596,13 @@ test('T3-CONTEXT-FORK: ACP session/fork and /btw side-chat fork launch isolated 
   const allForkPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/fork`);
   assert.equal(allForkPosts.length, 2);
   assert.equal(allForkPosts[1].body.harness, 'codex');
-  // Must NEVER call /handoff for a side-chat fork!
   assert.equal(disp.requests.filter(r => r.path.endsWith('/handoff')).length, 0);
-  // Invocation ran on the new forked session ID, not the parent session ID.
   assert.ok(disp.requests.some(r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations`));
-  // Side-chat title derived from trailing User message.
   assert.deepEqual(
     sideUpdates.filter(u => u.sessionUpdate === 'session_info_update').map(u => u.title),
     ['Explain how the auth middleware works'],
   );
 
-  // 3. Same-harness cross-process /btw inherits parent thread's non-default modelId & thinkingLevel.
   piClient.send(4, 'session/set_config_option', { sessionId: srcSid, configId: 'model', value: 'claude-sonnet-5-5' });
   await piClient.next();
   const piSideClient = await spawnClient(t, { home, apNoop, harness: 'pi' });

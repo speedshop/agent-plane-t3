@@ -64,7 +64,6 @@ export function createOathRecorder(outPath = process.env.AP_T3_OATHS_OUT || DEFA
       try {
         unlinkSync(outPath);
       } catch {
-        // Ignore cleanup races.
       }
     }
   }

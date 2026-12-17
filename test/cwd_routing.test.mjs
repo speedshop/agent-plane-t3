@@ -270,7 +270,6 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       const { send, next } = await spawnBridge(sub, { dispatcherUrl: disp.dispatcherUrl, signed });
       disp.requests.length = 0;
 
-      // 1. .agent-plane.json with { project, repository, template }
       send(1, 'session/new', { cwd: acmeDir });
       const acmeRes = await next();
       assert.equal(acmeRes.result.models.currentModelId, 'acme-pro');
@@ -287,10 +286,8 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       assert.equal(acmeValidateReq.body.project, 'acme');
       assert.equal(acmeValidateReq.body.repository, 'acme/portal');
       assert.equal(acmeValidateReq.body.template, 'acme-custom');
-      // Deferred launch: POST /v1/sessions is not sent until the first prompt
       assert.equal(disp.requests.find(r => r.method === 'POST' && r.path === '/v1/sessions'), undefined);
 
-      // session/set_config_option, session/resume, session/prompt, and session/delete use the session's target
       disp.requests.length = 0;
       send(2, 'session/set_config_option', { sessionId: acmeSessionId, configId: 'model', value: 'acme-fast' });
       const switched = await next();
@@ -304,7 +301,6 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
       assert.equal(resumed.result.models.currentModelId, 'acme-fast');
       assert.equal(disp.requests.find(r => r.path === '/v1/models').query.project, 'acme');
 
-      // First prompt triggers POST /v1/sessions with the switched model ('acme-fast')
       disp.requests.length = 0;
       send(31, 'session/prompt', { sessionId: acmeSessionId, prompt: [{ type: 'text', text: 'hi' }] });
       let acmePromptRes;
@@ -340,7 +336,6 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
         assert.ok(disp.requests.some(r => r.method === 'DELETE' && r.path === `/v1/sessions/${acmeSessionId}`));
       }
 
-      // 2. .agent-plane.json with zero-repo { project, template }
       disp.requests.length = 0;
       send(5, 'session/new', { cwd: zeroRepoDir });
       const notesRes = await next();
@@ -381,7 +376,6 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
         assert.equal(claims.repository, 'notes-app');
       }
 
-      // 3. cwd matching /.../gh/owner/repo
       disp.requests.length = 0;
       send(7, 'session/new', { cwd: ghDir });
       const ghRes = await next();
@@ -411,7 +405,6 @@ test('cwd routing resolves .agent-plane.json (full and zero-repo), /gh/owner/rep
         assert.equal(ghCreateReq.body.template, undefined);
       }
 
-      // 4. Fallback to client.json when cwd has neither (or invalid/oversized .agent-plane.json or bad /gh/ segments)
       for (const [reqId, cwd] of [
         [8, plainDir],
         [9, invalidJsonDir],

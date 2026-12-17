@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Runner for the pinned real T3 Code Playwright E2E suite (zero fake peers).
-//
-// Target configuration (same target-agnostic env vars as test/blackbox_t3.test.mjs):
-//   AP_CLIENT_HOME=/path/to/ap-home  (or AP_DISPATCHER_URL + AP_OPERATOR_TOKEN)
-//   AP_BIN=/path/to/ap
-//   T3_BIN=/path/to/t3               (optional; auto-discovers `t3` on PATH or ~/.t3/bin/t3)
-//   AP_E2E_REQUIRED=1                (fail instead of skipping when target is unconfigured)
-//   AP_E2E_REAL_HARNESS=1            (enable real-harness turn + Usage dashboard assertions)
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
@@ -43,7 +35,6 @@ function resolvePlaywrightPython() {
       }
     }
   } catch {
-    // Fall through to error.
   }
   return null;
 }

@@ -132,7 +132,6 @@ async function resolveCatalogFor(clientData, token, targetHarness) {
       );
       if (live.models.length > 0) return live;
     } catch {
-      // Fall back cleanly to static client.json models when Dispatcher is unreachable.
     }
   }
   return fallback;
@@ -330,7 +329,6 @@ async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
         -32000,
       );
     }
-    // Keep last known catalog or static fallback when Dispatcher is unreachable.
     return fallback;
   }
 }
@@ -457,7 +455,6 @@ function extractImageFilename(part) {
       const base = basename(decodeURIComponent(parsed.pathname));
       if (base && base !== '/' && base !== '.') return base;
     } catch {
-      // Ignore non-URL uri metadata
     }
   }
   return undefined;
@@ -751,7 +748,6 @@ async function invoke(method, params) {
       target: resolvedTarget,
       skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
       cursor: { lastSequence: 0 },
-      // Fresh thread-scoped proxy only — never inherit parent thread's T3 MCP credentials or grants.
       t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
       titleEmitted: false,
     });
