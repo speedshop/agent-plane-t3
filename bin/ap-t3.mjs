@@ -15,6 +15,7 @@ import {
   validateModelSelection,
 } from '../lib/dispatcher.mjs';
 import { deriveThreadTitle } from '../lib/errors.mjs';
+import { inlineT3FileAttachments } from '../lib/file_attachments.mjs';
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
@@ -504,7 +505,8 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
     );
   }
 
-  const message = textBlocks.length > 0 ? hostedPrompt(textBlocks) : '';
+  const rawMessage = textBlocks.length > 0 ? hostedPrompt(textBlocks) : '';
+  const message = allowAttachments ? inlineT3FileAttachments(rawMessage) : rawMessage;
   if (!message.trim() && attachments.length === 0) throw new ProtocolError('Empty prompt');
   return { message, attachments };
 }
