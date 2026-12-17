@@ -17,7 +17,7 @@ import {
   validateModelSelection,
 } from '../lib/dispatcher.mjs';
 import { deriveThreadTitle } from '../lib/errors.mjs';
-import { inlineT3FileAttachments } from '../lib/file_attachments.mjs';
+import { formatInlineTextAttachment, inlineT3AttachmentFilePath, inlineT3FileAttachments } from '../lib/file_attachments.mjs';
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
@@ -463,6 +463,7 @@ function extractImageFilename(part) {
 function extractPromptAndAttachments(blocks, allowAttachments) {
   if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
   const textBlocks = [];
+  const embeddedBlocks = [];
   const attachments = [];
 
   for (const part of blocks) {
@@ -513,15 +514,45 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       });
       continue;
     }
+    if (allowAttachments && part?.type === 'resource' && typeof part.resource?.text === 'string') {
+      const filename = extractImageFilename(part) ?? 'attachment.txt';
+      const mimeType = typeof part.resource.mimeType === 'string' && part.resource.mimeType.trim()
+        ? part.resource.mimeType.trim()
+        : 'text/plain';
+      embeddedBlocks.push(formatInlineTextAttachment({ filename, mimeType, text: part.resource.text }));
+      continue;
+    }
+    if (allowAttachments && part?.type === 'resource_link' && typeof part.uri === 'string') {
+      const filename = extractImageFilename(part) ?? 'attachment';
+      const mimeType = typeof part.mimeType === 'string' && part.mimeType.trim()
+        ? part.mimeType.trim()
+        : 'application/octet-stream';
+      let localPath = null;
+      if (part.uri.startsWith('file://')) {
+        try {
+          localPath = fileURLToPath(part.uri);
+        } catch {
+          localPath = null;
+        }
+      }
+      const inlined = localPath ? inlineT3AttachmentFilePath(localPath, { filename, mimeType }) : null;
+      if (inlined) {
+        embeddedBlocks.push(inlined);
+      }
+      continue;
+    }
     throw new ProtocolError(
       allowAttachments
-        ? 'Only text prompts and base64 data:image/* attachments are supported'
+        ? 'Only text prompts, embedded file resources, and base64 data:image/* attachments are supported'
         : 'Only text prompts are supported',
     );
   }
 
   const rawMessage = textBlocks.length > 0 ? hostedPrompt(textBlocks) : '';
-  const message = allowAttachments ? inlineT3FileAttachments(rawMessage) : rawMessage;
+  const baseMessage = allowAttachments ? inlineT3FileAttachments(rawMessage) : rawMessage;
+  const message = embeddedBlocks.length > 0
+    ? (baseMessage ? `${baseMessage}\n\n${embeddedBlocks.join('\n\n')}` : embeddedBlocks.join('\n\n'))
+    : baseMessage;
   if (!message.trim() && attachments.length === 0) throw new ProtocolError('Empty prompt');
   return { message, attachments };
 }
@@ -538,7 +569,7 @@ async function invoke(method, params) {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
       agentCapabilities: {
-        promptCapabilities: { image: hasDispatcher },
+        promptCapabilities: { image: hasDispatcher, embeddedContext: hasDispatcher },
         sessionCapabilities: { resume: {}, close: {}, delete: {}, ...(hasDispatcher ? { fork: {} } : {}) },
       },
       authMethods: [],

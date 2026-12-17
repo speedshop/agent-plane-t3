@@ -853,3 +853,77 @@ test('SWARM4-014: advertises catalog skills from Dispatcher /v1/models as $-pref
   const grillCmd = advertisedCommands[0].find(c => c.name === '$grill-me');
   assert.equal(grillCmd.description, 'A relentless interview to sharpen a plan or design.');
 });
+
+test('SWARM5-006: advertises embeddedContext and delivers ACP resource and resource_link non-image attachments safely', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'http' });
+  const t3Home = mkdtempSync(join(tmpdir(), 'ap-t3-swarm5-006-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'ap-t3-swarm5-006-outside-'));
+  t.after(() => {
+    rmSync(t3Home, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+  const attachmentsDir = join(t3Home, 'userdata', 'attachments');
+  mkdirSync(attachmentsDir, { recursive: true });
+
+  const pdfPath = join(attachmentsDir, 'qa_note.pdf');
+  const pdfContent = '%PDF-1.4\n1 0 obj\n<< /Length 36 >>\nstream\nBT (EMBEDDED_PDF_TOKEN_777) Tj ET\nendstream\nendobj\n%%EOF\n';
+  writeFileSync(pdfPath, pdfContent, 'latin1');
+
+  const outsideSecret = join(outsideDir, 'secret.txt');
+  writeFileSync(outsideSecret, 'OUTSIDE_SECRET_DO_NOT_LEAK\n');
+
+  const { send, next, init } = await spawnClient(t, {
+    harness: 'claude',
+    dispatcherUrl: disp.dispatcherUrl,
+    env: { T3CODE_HOME: t3Home },
+  });
+
+  assert.equal(init.result?.agentCapabilities?.promptCapabilities?.image, true);
+  assert.equal(init.result?.agentCapabilities?.promptCapabilities?.embeddedContext, true);
+
+  send(1, 'session/new', {});
+  const { result: { sessionId } } = await next();
+
+  send(2, 'session/prompt', {
+    sessionId,
+    prompt: [
+      { type: 'text', text: '[QA] What is the SECRET_TOKEN value inside the attached text file?' },
+      {
+        type: 'resource',
+        resource: {
+          uri: `file://${join(attachmentsDir, 'qa_attachment_note.txt')}`,
+          mimeType: 'text/plain',
+          text: 'SECRET_TOKEN=NON_IMG_TOKEN_519\n',
+        },
+      },
+      {
+        type: 'resource_link',
+        uri: `file://${pdfPath}`,
+        name: 'qa_note.pdf',
+        mimeType: 'application/pdf',
+        size: Buffer.byteLength(pdfContent, 'latin1'),
+      },
+      {
+        type: 'resource_link',
+        uri: `file://${outsideSecret}`,
+        name: 'secret.txt',
+        mimeType: 'text/plain',
+      },
+    ],
+  });
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+  }
+
+  const invReq = disp.requests.find(r => r.method === 'POST' && r.path.endsWith('/invocations'));
+  assert.ok(invReq, 'expected POST /invocations');
+  const sentPrompt = invReq.body.prompt;
+  assert.match(sentPrompt, /SECRET_TOKEN=NON_IMG_TOKEN_519/);
+  assert.match(sentPrompt, /name="qa_attachment_note\.txt"/);
+  assert.match(sentPrompt, /EMBEDDED_PDF_TOKEN_777/);
+  assert.doesNotMatch(sentPrompt, /OUTSIDE_SECRET_DO_NOT_LEAK/);
+});
