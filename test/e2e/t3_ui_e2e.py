@@ -148,8 +148,18 @@ class T3CodeE2ETest(unittest.TestCase):
                             "usageAccess": "allowed",
                             "config": {"binaryPath": "/nonexistent/agent-plane-usage-reader"},
                         },
-                        "claudeAgent": {"driver": "claudeAgent", "enabled": False},
-                        "codex": {"driver": "codex", "enabled": False},
+                        "claudeAgent": {
+                            "driver": "claudeAgent",
+                            "enabled": True,
+                            "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/agent-plane-usage-reader"},
+                        },
+                        "codex": {
+                            "driver": "codex",
+                            "enabled": True,
+                            "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/agent-plane-usage-reader"},
+                        },
                     }
                 },
                 indent=2,

@@ -108,4 +108,80 @@ describe('T3 Pi-format usage log (BUG-012)', () => {
     });
     assert.equal(zeroEntry, null);
   });
+
+  it('SWARM2-005: preserves cached_input_tokens and routes claude/codex/pi turns to native T3 usage directories', () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-usage-home-'));
+    try {
+      const env = {
+        CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+        CODEX_HOME: join(fakeHome, '.codex'),
+        PI_CODING_AGENT_DIR: join(fakeHome, '.pi', 'agent'),
+      };
+
+      const claudeRes = recordUsageTurn({
+        sessionId: 'sess-claude-1',
+        invocationId: 'inv-c1',
+        harness: 'claude',
+        model: 'claude-sonnet-5-5',
+        rawUsage: {
+          input_tokens: 1500,
+          output_tokens: 400,
+          cache_read_tokens: 25000,
+          cache_write_tokens: 1200,
+          cost_usd: 0.042,
+        },
+        env,
+        now: new Date('2026-12-17T01:00:00.000Z'),
+      });
+      assert.ok(claudeRes);
+      assert.ok(claudeRes.filePath.startsWith(join(fakeHome, '.claude', 'projects', 'agent-plane')));
+      const claudeLines = readFileSync(claudeRes.filePath, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(claudeLines.length, 1);
+      assert.equal(claudeLines[0].type, 'assistant');
+      assert.equal(claudeLines[0].sessionId, 'sess-claude-1');
+      assert.equal(claudeLines[0].message.model, 'claude-sonnet-5-5');
+      assert.equal(claudeLines[0].message.usage.input_tokens, 1500);
+      assert.equal(claudeLines[0].message.usage.output_tokens, 400);
+      assert.equal(claudeLines[0].message.usage.cache_read_input_tokens, 25000);
+      assert.equal(claudeLines[0].message.usage.cache_creation_input_tokens, 1200);
+
+      const codexRes = recordUsageTurn({
+        sessionId: 'sess-codex-1',
+        invocationId: 'inv-x1',
+        harness: 'codex',
+        model: 'gpt-6.3-astra',
+        rawUsage: {
+          input_tokens: 987996,
+          output_tokens: 3805,
+          cached_input_tokens: 283392,
+        },
+        env,
+        now: new Date('2026-12-17T01:05:00.000Z'),
+      });
+      assert.ok(codexRes);
+      assert.ok(codexRes.filePath.startsWith(join(fakeHome, '.codex', 'sessions', '2026', '12', '17')));
+      const codexLines = readFileSync(codexRes.filePath, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(codexLines[0].type, 'session_meta');
+      assert.equal(codexLines[0].payload.id, 'sess-codex-1');
+      assert.equal(codexLines[1].type, 'turn_context');
+      assert.equal(codexLines[1].payload.model, 'gpt-6.3-astra');
+      assert.equal(codexLines[2].type, 'event_msg');
+      assert.equal(codexLines[2].payload.type, 'token_count');
+      assert.equal(codexLines[2].payload.info.last_token_usage.input_tokens, 987996);
+      assert.equal(codexLines[2].payload.info.last_token_usage.cached_input_tokens, 283392);
+      assert.equal(codexLines[2].payload.info.last_token_usage.output_tokens, 3805);
+
+      // Pi format also extracts cached_input_tokens
+      const piEntry = buildPiUsageEntry({
+        sessionId: 'sess-pi-1',
+        harness: 'pi',
+        model: 'gpt-6.3-astra',
+        rawUsage: { input_tokens: 1000, output_tokens: 100, cached_input_tokens: 400 },
+      });
+      assert.equal(piEntry.usage.cacheRead, 400);
+      assert.equal(piEntry.usage.input, 600);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });
