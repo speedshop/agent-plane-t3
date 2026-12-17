@@ -144,17 +144,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ap-kvm/harnesses
-          key: ap-kvm-harnesses-v1-${{ hashFiles('agent-plane/harnesses/pi/**', 'agent-plane/harnesses/claude/**', 'agent-plane/harnesses/codex/**') }}
+          key: ap-kvm-harnesses-v1-${{ hashFiles('agent-plane/harnesses/pi/**', 'agent-plane/harnesses/claude/**', 'agent-plane/harnesses/codex/**', 'agent-plane/harnesses/shared/**') }}
 
       - name: Build and export harness OCI image archives (pi, claude, codex)
         if: steps.cache-harness-tars.outputs.cache-hit != 'true'
         working-directory: agent-plane
         run: |
           mkdir -p "$HOME/.cache/ap-kvm/harnesses"
-          for h in pi claude codex; do
+          for h in pi claude; do
             docker build -t "ap-kvm-harness-${h}:ci" "harnesses/${h}"
             docker save "ap-kvm-harness-${h}:ci" -o "$HOME/.cache/ap-kvm/harnesses/${h}.tar"
           done
+          if [ -d harnesses/shared ]; then
+            docker build -t "ap-kvm-harness-codex:ci" -f harnesses/codex/Dockerfile harnesses
+          else
+            docker build -t "ap-kvm-harness-codex:ci" harnesses/codex
+          fi
+          docker save "ap-kvm-harness-codex:ci" -o "$HOME/.cache/ap-kvm/harnesses/codex.tar"
 
       - name: Build black-box Compose images
         uses: docker/bake-action@v6
