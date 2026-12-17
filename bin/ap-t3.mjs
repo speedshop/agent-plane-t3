@@ -909,7 +909,7 @@ async function invoke(method, params) {
     case 'session/cancel':
       if (session.active) {
         session.active.cancel.abort();
-      } else if (session.mode === 'dispatcher' && session.created !== false) {
+      } else if (session.created !== false) {
         await cancelActiveInvocations(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
           signal: disconnect.signal,
         }).catch(() => {});
