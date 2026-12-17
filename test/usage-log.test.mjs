@@ -1,14 +1,52 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
+  SUPPORTED_USAGE_HARNESSES,
   buildPiUsageEntry,
   diffCumulativeUsage,
   inferProvider,
   recordUsageTurn,
+  resolveUsageSink,
 } from '../lib/usage-log.mjs';
+
+function decodeProtobufFields(bytes) {
+  let offset = 0;
+  const result = new Map();
+  const readVarint = () => {
+    let shift = 0n;
+    let value = 0n;
+    while (offset < bytes.length) {
+      const byte = bytes[offset++];
+      value |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return Number(value);
+      shift += 7n;
+    }
+    throw new Error('Truncated varint');
+  };
+  while (offset < bytes.length) {
+    const tag = readVarint();
+    const fieldNumber = Math.floor(tag / 8);
+    const wire = tag % 8;
+    let val;
+    if (wire === 0) {
+      val = readVarint();
+    } else if (wire === 2) {
+      const len = readVarint();
+      val = bytes.subarray(offset, offset + len);
+      offset += len;
+    } else {
+      throw new Error(`Unsupported wire type ${wire}`);
+    }
+    const list = result.get(fieldNumber);
+    if (list) list.push(val);
+    else result.set(fieldNumber, [val]);
+  }
+  return result;
+}
 
 describe('T3 Pi-format usage log (BUG-012)', () => {
   it('infers provider from model and harness', () => {
@@ -180,6 +218,121 @@ describe('T3 Pi-format usage log (BUG-012)', () => {
       });
       assert.equal(piEntry.usage.cacheRead, 400);
       assert.equal(piEntry.usage.input, 600);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('SWARM3-001: routes agy turns to native Antigravity SQLite conversations DB instead of Pi and never falls through unknown harnesses to Pi', () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-usage-agy-'));
+    try {
+      const env = {
+        HOME: fakeHome,
+        CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+        CODEX_HOME: join(fakeHome, '.codex'),
+        PI_CODING_AGENT_DIR: join(fakeHome, '.pi', 'agent'),
+        ANTIGRAVITY_DATA_DIR: join(fakeHome, '.gemini', 'antigravity'),
+      };
+
+      const agyTurn1 = recordUsageTurn({
+        sessionId: 'sess-agy-1',
+        invocationId: 'inv-ag-1',
+        harness: 'agy',
+        model: 'google/gemini-4-neon',
+        rawUsage: {
+          input_tokens: 12000,
+          output_tokens: 450,
+          cache_read_tokens: 3000,
+          cache_write_tokens: 500,
+          reasoning_tokens: 120,
+        },
+        env,
+        now: new Date('2026-12-17T01:30:00.000Z'),
+      });
+      assert.ok(agyTurn1);
+      assert.ok(
+        agyTurn1.filePath.startsWith(join(fakeHome, '.gemini', 'antigravity', 'conversations')),
+        `expected agy usage under Antigravity conversations dir, got ${agyTurn1.filePath}`,
+      );
+      assert.ok(agyTurn1.filePath.endsWith('.db'), `expected SQLite .db file, got ${agyTurn1.filePath}`);
+      assert.equal(
+        existsSync(join(fakeHome, '.pi', 'agent', 'sessions', 'agent-plane', 'sess-agy-1.jsonl')),
+        false,
+        'agy turns must NEVER be written into Pi sessions dir',
+      );
+
+      // Mid-session model switch in the same AG session appends a second step row
+      const agyTurn2 = recordUsageTurn({
+        sessionId: 'sess-agy-1',
+        invocationId: 'inv-ag-2',
+        harness: 'agy',
+        model: 'gemini-4-carbon',
+        rawUsage: {
+          input_tokens: 8000,
+          output_tokens: 300,
+          cache_read_tokens: 1500,
+        },
+        env,
+        now: new Date('2026-12-17T01:31:00.000Z'),
+      });
+      assert.ok(agyTurn2);
+      assert.equal(agyTurn2.filePath, agyTurn1.filePath);
+
+      // Verify SQLite steps table and exact protobuf fields matching T3 antigravityUsageReader
+      const db = new DatabaseSync(agyTurn1.filePath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT rowid AS row_id, idx, metadata AS data FROM steps ORDER BY rowid').all();
+        assert.equal(rows.length, 2);
+
+        const step0 = decodeProtobufFields(rows[0].data);
+        const ts0 = decodeProtobufFields(step0.get(1)[0]);
+        assert.equal(ts0.get(1)[0], Math.floor(Date.parse('2026-12-17T01:30:00.000Z') / 1000));
+        const model0 = decodeProtobufFields(step0.get(24)[0]);
+        assert.equal(Buffer.from(model0.get(12)[0]).toString('utf8'), 'gemini-4-neon');
+        assert.equal(Buffer.from(model0.get(8)[0]).toString('utf8'), 'gemini-4-neon');
+        const usage0 = decodeProtobufFields(step0.get(9)[0]);
+        assert.equal(usage0.get(2)[0], 12000); // uncachedInputTokens
+        assert.equal(usage0.get(3)[0], 450);   // outputTokens
+        assert.equal(usage0.get(4)[0], 500);   // cacheCreationTokens
+        assert.equal(usage0.get(5)[0], 3000);  // cachedInputTokens
+        assert.equal(usage0.get(9)[0], 120);   // reasoningTokens
+        assert.ok(Buffer.from(usage0.get(11)[0]).toString('utf8').startsWith('sess-agy-1:inv-ag-1:'));
+
+        const step1 = decodeProtobufFields(rows[1].data);
+        const model1 = decodeProtobufFields(step1.get(24)[0]);
+        assert.equal(Buffer.from(model1.get(12)[0]).toString('utf8'), 'gemini-4-carbon');
+        const usage1 = decodeProtobufFields(step1.get(9)[0]);
+        assert.equal(usage1.get(2)[0], 8000);
+        assert.equal(usage1.get(3)[0], 300);
+        assert.equal(usage1.get(5)[0], 1500);
+      } finally {
+        db.close();
+      }
+
+      // Poka-yoke: every supported harness maps to a distinct native sink and distinct directory
+      const apT3Source = readFileSync(new URL('../bin/ap-t3.mjs', import.meta.url), 'utf8');
+      const harnessKeys = [...apT3Source.matchAll(/^\s+(pi|claude|codex|agy):\s+\{\s+key:/gm)].map((m) => m[1]);
+      assert.deepEqual([...harnessKeys].sort(), [...SUPPORTED_USAGE_HARNESSES].sort());
+      const sinks = new Set(SUPPORTED_USAGE_HARNESSES.map((h) => resolveUsageSink(h)));
+      assert.equal(sinks.size, SUPPORTED_USAGE_HARNESSES.length);
+      assert.equal(sinks.has(null), false);
+
+      // Poka-yoke: unknown/unmapped harness must NOT silently fall through to Pi
+      const unknownRes = recordUsageTurn({
+        sessionId: 'sess-unknown-1',
+        invocationId: 'inv-u1',
+        harness: 'future-harness',
+        model: 'gemini-4-carbon',
+        rawUsage: { input_tokens: 1000, output_tokens: 100 },
+        env,
+        now: new Date('2026-12-17T01:32:00.000Z'),
+      });
+      assert.equal(unknownRes, null);
+      assert.equal(
+        existsSync(join(fakeHome, '.pi', 'agent', 'sessions', 'agent-plane', 'sess-unknown-1.jsonl')),
+        false,
+        'unknown harness must never fall through to Pi',
+      );
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }

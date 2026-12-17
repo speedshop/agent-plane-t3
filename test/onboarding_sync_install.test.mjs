@@ -260,6 +260,11 @@ test('BUG-012: installProviderSettings enables pi provider with usageAccess=allo
   assert.equal(merged.providerInstances.pi.driver, 'pi');
   assert.equal(merged.providerInstances.pi.enabled, true);
   assert.equal(merged.providerInstances.pi.usageAccess, 'allowed');
+  assert.equal(merged.providerInstances.claudeAgent.usageAccess, 'allowed');
+  assert.equal(merged.providerInstances.codex.usageAccess, 'allowed');
+  assert.equal(merged.providerInstances.antigravity.driver, 'antigravity');
+  assert.equal(merged.providerInstances.antigravity.enabled, false);
+  assert.equal(merged.providerInstances.antigravity.usageAccess, 'allowed');
 
   // Respects explicit user denial
   writeFileSync(settingsPath, JSON.stringify({ providerInstances: { pi: { driver: 'pi', enabled: true, usageAccess: 'denied' } } }), 'utf8');
