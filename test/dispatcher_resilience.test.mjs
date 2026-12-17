@@ -467,3 +467,61 @@ test('promptDispatcher cancels backend invocation when inactivity watchdog fires
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(cancelCount, 1, 'expected backend invocation to be cancelled instead of orphaned');
 });
+
+test('promptDispatcher survives quiet snapshot SSE polls behind nginx when X-Accel-Buffering is stripped (R5-001)', { timeout: 10000 }, async t => {
+  const startedAt = Date.now();
+  let polls = 0;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess7/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_7' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess7/events') {
+      polls += 1;
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      let body = '';
+      if (after < 1) {
+        body = `id: 1\nevent: state_change\ndata: ${JSON.stringify({ sequence: 1, type: 'state_change', state: 'running' })}\n\n`;
+      } else if (Date.now() - startedAt >= 650) {
+        body = [
+          `id: 2\nevent: text_delta\ndata: ${JSON.stringify({ sequence: 2, type: 'text_delta', delta: 'SURVIVED_QUIET_POLL' })}\n\n`,
+          `id: 3\nevent: invocation_complete\ndata: ${JSON.stringify({ sequence: 3, type: 'invocation_complete', stop_reason: 'end_turn' })}\n\n`,
+        ].join('');
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess7/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const chunks = [];
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+  const result = await promptDispatcher(
+    { dispatcherUrl: url, retryWindowMs: 2_000, streamReconnectWindowMs: 350, streamIdleTimeoutMs: 5_000 },
+    'sess7',
+    { message: 'long step behind nginx', model: 'gemini-4-neon' },
+    update => {
+      if (update.sessionUpdate === 'agent_message_chunk') chunks.push(update.content.text);
+    },
+    cancel.signal,
+    disconnect.signal,
+  );
+
+  assert.deepEqual(result, { stopReason: 'end_turn' });
+  assert.equal(chunks.join(''), 'SURVIVED_QUIET_POLL');
+  assert.ok(polls >= 3, `expected multiple snapshot polls across quiet period, got ${polls}`);
+});
