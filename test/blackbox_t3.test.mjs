@@ -633,7 +633,6 @@ if (!target.configured && !E2E_REQUIRED) {
             'bin/ap-t3.mjs',
             'lib/dispatcher.mjs',
             'lib/html_sanitize.mjs',
-            'lib/pi.mjs',
             'lib/preview.mjs',
             'lib/wire.mjs',
             'NODE-LICENSE',

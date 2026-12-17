@@ -311,7 +311,7 @@ async function spawnClient(t, { harness = 'pi', dispatcherUrl, token = 'secret-o
 
   const proc = spawn(
     process.execPath,
-    [local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', harness],
+    [local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--harness', harness],
     { stdio: ['pipe', 'pipe', 'pipe'], cwd: home, env: env ? { ...process.env, ...env } : process.env },
   );
   let stderr = '';
@@ -357,7 +357,7 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
   writeFileSync(join(home, 'operator.token'), disp.token);
 
   const { stdout: allRaw } = await execFileAsync(process.execPath, [
-    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--provider-all',
+    local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--provider-all',
   ], { encoding: 'utf8' });
   const allOut = JSON.parse(allRaw);
   assert.deepEqual(Object.keys(allOut.providerInstances).sort(), ['ap_agy', 'ap_claude', 'ap_codex', 'ap_pi']);
@@ -369,7 +369,7 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
   assert.equal(allOut.providerInstances.ap_agy.models.currentModelId, 'gemini-2.5-pro');
 
   const { stdout: singleRaw } = await execFileAsync(process.execPath, [
-    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'codex', '--provider',
+    local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--harness', 'codex', '--provider',
   ], { encoding: 'utf8' });
   const singleOut = JSON.parse(singleRaw);
   assert.deepEqual(Object.keys(singleOut.providerInstances), ['ap_codex']);
@@ -380,14 +380,14 @@ test('--provider and --provider-all emit all 4 harnesses with live discovery and
     models: { claude: 'fallback-claude-model' },
   }));
   const { stdout: offlineRaw } = await execFileAsync(process.execPath, [
-    local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'claude', '--provider',
+    local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--harness', 'claude', '--provider',
   ], { encoding: 'utf8' });
   const offlineOut = JSON.parse(offlineRaw);
   assert.equal(offlineOut.providerInstances.ap_claude.models.currentModelId, 'fallback-claude-model');
 
   await assert.rejects(
     execFileAsync(process.execPath, [
-      local('bin/ap-t3.mjs'), '--ap', local('fixtures/ap.mjs'), '--home', home, '--harness', 'unknown', '--provider',
+      local('bin/ap-t3.mjs'), '--ap', process.execPath, '--home', home, '--harness', 'unknown', '--provider',
     ]),
     err => err.code === 2,
   );

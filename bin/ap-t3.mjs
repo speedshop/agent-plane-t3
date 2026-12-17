@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
@@ -20,7 +19,6 @@ import {
 import { deriveThreadTitle } from '../lib/errors.mjs';
 import { formatInlineTextAttachment, inlineT3AttachmentFilePath, inlineT3FileAttachments } from '../lib/file_attachments.mjs';
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
-import { prompt } from '../lib/pi.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { installProviderSettings, parseGitRemoteFromCwd, syncProjects } from '../lib/sync.mjs';
 import { T3McpProxy } from '../lib/t3_mcp_proxy.mjs';
@@ -196,19 +194,19 @@ const {
 
 const token = readOperatorToken(home);
 const operatorKey = readOperatorPrivateKey(home);
-const hasDispatcher = typeof dispatcherUrl === 'string' && dispatcherUrl.trim().length > 0;
-const dispatcherConfig = hasDispatcher
-  ? {
-    dispatcherUrl: dispatcherUrl.trim(),
-    token,
-    operatorKey,
-    brokerId,
-    compartment,
-    policyRevision,
-    project,
-    repository,
-  }
-  : null;
+if (typeof dispatcherUrl !== 'string' || !dispatcherUrl.trim()) {
+  throw new Error('Configure dispatcher_url in client.json');
+}
+const dispatcherConfig = {
+  dispatcherUrl: dispatcherUrl.trim(),
+  token,
+  operatorKey,
+  brokerId,
+  compartment,
+  policyRevision,
+  project,
+  repository,
+};
 const harnessMeta = HARNESSES[harness];
 
 const MAX_PROJECT_CONFIG_BYTES = 16 * 1024;
@@ -290,19 +288,16 @@ function resolveTargetFromCwd(cwd, fallback) {
 }
 
 const defaultTarget = {
-  project: optionalNonEmptyString(project) ?? (hasDispatcher && !optionalNonEmptyString(repository) ? 'scratch' : undefined),
+  project: optionalNonEmptyString(project) ?? (!optionalNonEmptyString(repository) ? 'scratch' : undefined),
   repository: optionalNonEmptyString(repository),
   template: optionalNonEmptyString(template),
 };
 
-if (!defaultTarget.repository && !(hasDispatcher && defaultTarget.project)) {
+if (!defaultTarget.repository && !defaultTarget.project) {
   throw new Error(`Configure a repository and a hosted ${harness} model in client.json`);
 }
 
 let catalog = staticModelsFor(models, harness);
-if (!hasDispatcher && catalog.models.length === 0) {
-  throw new Error(`Configure a repository and a hosted ${harness} model in client.json`);
-}
 
 const sessions = new Map();
 const disconnect = new AbortController();
@@ -311,7 +306,6 @@ let initialized = false;
 let interactive = false;
 
 async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
-  if (!dispatcherConfig) return targetHarness === harness ? catalog : staticModelsFor(models, targetHarness);
   try {
     const live = await discoverModels(dispatcherConfig, targetHarness, target);
     if (target === defaultTarget && targetHarness === harness && live.models.length > 0) {
@@ -374,35 +368,18 @@ async function validateSelection(
   modelId,
   thinkingLevel,
   target = defaultTarget,
-  currentCatalog = catalog,
   targetHarness = harness,
 ) {
   if (typeof modelId !== 'string' || !modelId.trim()) {
     throw new ProtocolError('Model is required', -32602);
   }
-  if (dispatcherConfig) {
-    return validateModelSelection(dispatcherConfig, {
-      harness: targetHarness,
-      model: modelId,
-      thinkingLevel,
-      repository: target.repository,
-      project: target.project,
-      template: target.template,
-    });
-  }
-  const found = currentCatalog.models.find(m => m.modelId === modelId);
-  if (!found) throw new ProtocolError('Model is fixed by the appliance');
-  if (thinkingLevel !== undefined && thinkingLevel !== null && thinkingLevel !== '') {
-    if (found.thinkingLevels.length === 0 || !found.thinkingLevels.includes(thinkingLevel)) {
-      throw new ProtocolError(`Unsupported thinking level '${thinkingLevel}' for model '${modelId}'`);
-    }
-  }
-  return { valid: true, model: modelId, thinkingLevel };
-}
-
-function run(...args) {
-  return execFileSync(ap, ['--home', home, ...args], {
-    cwd: '/', encoding: 'utf8', timeout: 10_000, maxBuffer: 16_384, stdio: ['ignore', 'pipe', 'ignore'],
+  return validateModelSelection(dispatcherConfig, {
+    harness: targetHarness,
+    model: modelId,
+    thinkingLevel,
+    repository: target.repository,
+    project: target.project,
+    template: target.template,
   });
 }
 
@@ -461,7 +438,7 @@ function extractImageFilename(part) {
   return undefined;
 }
 
-function extractPromptAndAttachments(blocks, allowAttachments) {
+function extractPromptAndAttachments(blocks) {
   if (!Array.isArray(blocks)) throw new ProtocolError('Only text prompts are supported');
   const textBlocks = [];
   const embeddedBlocks = [];
@@ -472,7 +449,7 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       textBlocks.push(part);
       continue;
     }
-    if (allowAttachments && part?.type === 'image') {
+    if (part?.type === 'image') {
       let dataUri;
       const mimeType = typeof part.mimeType === 'string' ? part.mimeType : part.mime_type;
       if (typeof part.data === 'string' && part.data.trim()) {
@@ -500,7 +477,6 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       continue;
     }
     if (
-      allowAttachments &&
       part?.type === 'resource' &&
       typeof part.resource?.blob === 'string' &&
       typeof part.resource?.mimeType === 'string' &&
@@ -515,7 +491,7 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       });
       continue;
     }
-    if (allowAttachments && part?.type === 'resource' && typeof part.resource?.text === 'string') {
+    if (part?.type === 'resource' && typeof part.resource?.text === 'string') {
       const filename = extractImageFilename(part) ?? 'attachment.txt';
       const mimeType = typeof part.resource.mimeType === 'string' && part.resource.mimeType.trim()
         ? part.resource.mimeType.trim()
@@ -523,7 +499,7 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       embeddedBlocks.push(formatInlineTextAttachment({ filename, mimeType, text: part.resource.text }));
       continue;
     }
-    if (allowAttachments && part?.type === 'resource_link' && typeof part.uri === 'string') {
+    if (part?.type === 'resource_link' && typeof part.uri === 'string') {
       const filename = extractImageFilename(part) ?? 'attachment';
       const mimeType = typeof part.mimeType === 'string' && part.mimeType.trim()
         ? part.mimeType.trim()
@@ -542,15 +518,11 @@ function extractPromptAndAttachments(blocks, allowAttachments) {
       }
       continue;
     }
-    throw new ProtocolError(
-      allowAttachments
-        ? 'Only text prompts, embedded file resources, and base64 data:image/* attachments are supported'
-        : 'Only text prompts are supported',
-    );
+    throw new ProtocolError('Only text prompts, embedded file resources, and base64 data:image/* attachments are supported');
   }
 
   const rawMessage = textBlocks.length > 0 ? hostedPrompt(textBlocks) : '';
-  const baseMessage = allowAttachments ? inlineT3FileAttachments(rawMessage) : rawMessage;
+  const baseMessage = inlineT3FileAttachments(rawMessage);
   const message = embeddedBlocks.length > 0
     ? (baseMessage ? `${baseMessage}\n\n${embeddedBlocks.join('\n\n')}` : embeddedBlocks.join('\n\n'))
     : baseMessage;
@@ -570,8 +542,8 @@ async function invoke(method, params) {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
       agentCapabilities: {
-        promptCapabilities: { image: hasDispatcher, embeddedContext: hasDispatcher },
-        sessionCapabilities: { resume: {}, close: {}, delete: {}, ...(hasDispatcher ? { fork: {} } : {}) },
+        promptCapabilities: { image: true, embeddedContext: true },
+        sessionCapabilities: { resume: {}, close: {}, delete: {}, fork: {} },
       },
       authMethods: [],
     };
@@ -584,7 +556,7 @@ async function invoke(method, params) {
     try {
       sessionCatalog = await refreshCatalog(target);
     } catch (err) {
-      if (dispatcherConfig && err instanceof ProtocolError && err.code === -32602) {
+      if (err instanceof ProtocolError && err.code === -32602) {
         authError = err.message;
         sessionCatalog = catalog;
       } else {
@@ -596,59 +568,42 @@ async function invoke(method, params) {
     const requestedThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
     const validated = authError
       ? null
-      : await validateSelection(requestedModel, requestedThinking, target, sessionCatalog);
+      : await validateSelection(requestedModel, requestedThinking, target);
 
-    if (dispatcherConfig) {
-      const resolvedTarget = {
-        project: validated?.project ?? sessionCatalog.project ?? target.project,
-        repository: target.repository,
-        template: target.template,
-        compartment: validated?.compartment ?? sessionCatalog.compartment,
-        policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision,
-      };
-      const rawForkFrom = optionalNonEmptyString(
-        params.forkFromSessionId ?? params.fork_from_session_id ?? params._meta?.forkFromSessionId,
-      );
-      if (rawForkFrom) validateId(rawForkFrom);
-      const sessionId = randomBytes(16).toString('hex');
-      sessions.set(sessionId, {
-        mode: 'dispatcher',
-        dispatcherSessionId: sessionId,
-        created: false,
-        hasCompletedTurn: false,
-        authError,
-        harness,
-        harnessId: null,
-        sandboxId: null,
-        sandboxEndpointId: null,
-        forkFromSessionId: rawForkFrom ?? null,
-        t3ThreadId: extractT3ThreadId(params),
-        modelId: requestedModel,
-        thinkingLevel: requestedThinking,
-        explicitModel: Boolean(params.modelId ?? params.model),
-        explicitThinking: Boolean(params.thinkingLevel ?? params.thinking_level),
-        target: resolvedTarget,
-        skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
-        cursor: { lastSequence: 0 },
-        t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
-        titleEmitted: false,
-      });
-      return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId };
-    }
-
-    const targetRepository = target.repository ?? repository;
-    const intent = JSON.parse(run('new', '--github', targetRepository, '--harness', harness, '--interface', 'rpc', '--defer'));
-    validateId(intent.session_id);
-    if (intent.harness !== harness || intent.interface !== 'rpc' || intent.model_id !== requestedModel || sessions.has(intent.session_id)) {
-      throw new ProtocolError('Unexpected deferred session', -32000);
-    }
-    sessions.set(intent.session_id, {
-      mode: 'ap',
+    const resolvedTarget = {
+      project: validated?.project ?? sessionCatalog.project ?? target.project,
+      repository: target.repository,
+      template: target.template,
+      compartment: validated?.compartment ?? sessionCatalog.compartment,
+      policyRevision: validated?.policyRevision ?? sessionCatalog.policyRevision,
+    };
+    const rawForkFrom = optionalNonEmptyString(
+      params.forkFromSessionId ?? params.fork_from_session_id ?? params._meta?.forkFromSessionId,
+    );
+    if (rawForkFrom) validateId(rawForkFrom);
+    const sessionId = randomBytes(16).toString('hex');
+    sessions.set(sessionId, {
+      dispatcherSessionId: sessionId,
+      created: false,
+      hasCompletedTurn: false,
+      authError,
+      harness,
+      harnessId: null,
+      sandboxId: null,
+      sandboxEndpointId: null,
+      forkFromSessionId: rawForkFrom ?? null,
+      t3ThreadId: extractT3ThreadId(params),
       modelId: requestedModel,
       thinkingLevel: requestedThinking,
-      target,
+      explicitModel: Boolean(params.modelId ?? params.model),
+      explicitThinking: Boolean(params.thinkingLevel ?? params.thinking_level),
+      target: resolvedTarget,
+      skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
+      cursor: { lastSequence: 0 },
+      t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
+      titleEmitted: false,
     });
-    return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId: intent.session_id };
+    return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId };
   }
   if (!method.startsWith('session/')) throw new ProtocolError('Method not found', -32601);
   const { sessionId } = params;
@@ -668,7 +623,6 @@ async function invoke(method, params) {
       const resolvedDispatcherSessionId = useRegistry ? registryEntry.dispatcherSessionId : sessionId;
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
       const resumedSession = {
-        mode: dispatcherConfig ? 'dispatcher' : 'ap',
         dispatcherSessionId: resolvedDispatcherSessionId,
         created: true,
         hasCompletedTurn: true,
@@ -692,7 +646,7 @@ async function invoke(method, params) {
         titleEmitted: true,
       };
       sessions.set(sessionId, resumedSession);
-      if (dispatcherConfig && incomingThreadId) {
+      if (incomingThreadId) {
         recordThreadSession(threadRegistryPath, incomingThreadId, {
           dispatcherSessionId: resolvedDispatcherSessionId,
           harness: sessionHarness,
@@ -708,7 +662,7 @@ async function invoke(method, params) {
       }
       if (incomingThreadId && !existing.t3ThreadId) {
         existing.t3ThreadId = incomingThreadId;
-        if (existing.mode === 'dispatcher' && existing.created !== false) {
+        if (existing.created !== false) {
           recordThreadSession(threadRegistryPath, incomingThreadId, {
             dispatcherSessionId: existing.dispatcherSessionId ?? sessionId,
             harness: existing.harness ?? harness,
@@ -722,9 +676,6 @@ async function invoke(method, params) {
     return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
   }
   if (method === 'session/fork') {
-    if (!dispatcherConfig) {
-      throw new ProtocolError('Session forking requires Agent Plane Dispatcher mode', -32601);
-    }
     const source = sessions.get(sessionId);
     const sourceDispatcherSessionId = source?.dispatcherSessionId ?? sessionId;
     const target = source?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
@@ -748,7 +699,6 @@ async function invoke(method, params) {
       requestedModel,
       requestedThinking,
       target,
-      sessionCatalog,
       targetHarness,
     );
     const resolvedTarget = {
@@ -772,7 +722,6 @@ async function invoke(method, params) {
     const forkedHarness = forked.harness ?? targetHarness;
     const forkedThreadId = extractT3ThreadId(params);
     sessions.set(forked.session_id, {
-      mode: 'dispatcher',
       dispatcherSessionId: forked.session_id,
       forkedFromSessionId: forked.forked_from_session_id ?? sourceDispatcherSessionId,
       created: true,
@@ -817,12 +766,6 @@ async function invoke(method, params) {
       const sessionHarness = session.harness ?? harness;
       const sessionCatalog = await refreshCatalog(target, sessionHarness);
       const nextModel = params.modelId;
-      if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
-        throw new ProtocolError(
-          `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
-          -32602,
-        );
-      }
       const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
       let nextThinking = session.thinkingLevel;
       if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
@@ -830,7 +773,7 @@ async function invoke(method, params) {
       } else if (entry && entry.thinkingLevels.length === 0) {
         nextThinking = undefined;
       }
-      await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
+      await validateSelection(nextModel, nextThinking, target, sessionHarness);
       session.modelId = nextModel;
       session.thinkingLevel = nextThinking;
       session.explicitModel = true;
@@ -852,12 +795,6 @@ async function invoke(method, params) {
       const sessionCatalog = await refreshCatalog(target, sessionHarness);
       if (params.configId === 'model') {
         const nextModel = params.value;
-        if (session.mode !== 'dispatcher' && session.created !== false && nextModel !== session.modelId) {
-          throw new ProtocolError(
-            `Cannot switch model mid-session (session is locked to '${session.modelId}'). Start a new thread to use '${nextModel}'.`,
-            -32602,
-          );
-        }
         const entry = sessionCatalog.models.find(m => m.modelId === nextModel);
         let nextThinking = session.thinkingLevel;
         if (entry && entry.thinkingLevels.length > 0 && !entry.thinkingLevels.includes(nextThinking)) {
@@ -865,7 +802,7 @@ async function invoke(method, params) {
         } else if (entry && entry.thinkingLevels.length === 0) {
           nextThinking = undefined;
         }
-        await validateSelection(nextModel, nextThinking, target, sessionCatalog, sessionHarness);
+        await validateSelection(nextModel, nextThinking, target, sessionHarness);
         session.modelId = nextModel;
         session.thinkingLevel = nextThinking;
         session.explicitModel = true;
@@ -886,7 +823,7 @@ async function invoke(method, params) {
         if (typeof nextThinking !== 'string' || !nextThinking.trim()) {
           throw new ProtocolError('Unsupported option');
         }
-        await validateSelection(session.modelId, nextThinking, target, sessionCatalog, sessionHarness);
+        await validateSelection(session.modelId, nextThinking, target, sessionHarness);
         session.thinkingLevel = nextThinking;
         session.explicitThinking = true;
         if (session.t3ThreadId && session.dispatcherSessionId) {
@@ -904,9 +841,6 @@ async function invoke(method, params) {
       throw new ProtocolError('Unsupported option');
     }
     case 'session/handoff': {
-      if (session.mode !== 'dispatcher' || !dispatcherConfig) {
-        throw new ProtocolError('In-place harness handoff requires Agent Plane Dispatcher mode', -32601);
-      }
       if (session.active) throw new ProtocolError('Session is busy');
       const targetHarness = optionalNonEmptyString(
         params.targetHarness ?? params.target_harness ?? params.harness,
@@ -920,7 +854,7 @@ async function invoke(method, params) {
       const nextModel = params.modelId ?? params.model ?? nextCatalog.defaultModelId;
       const selectedEntry = nextCatalog.models.find(m => m.modelId === nextModel);
       const nextThinking = params.thinkingLevel ?? params.thinking_level ?? selectedEntry?.defaultThinkingLevel;
-      await validateSelection(nextModel, nextThinking, target, nextCatalog, targetHarness);
+      await validateSelection(nextModel, nextThinking, target, targetHarness);
 
       if (session.created === false) {
         session.harness = targetHarness;
@@ -986,7 +920,7 @@ async function invoke(method, params) {
         session.active.cancel.abort();
         await session.active.result.catch(() => {});
       }
-      if (session.mode === 'dispatcher' && session.created !== false) {
+      if (session.created !== false) {
         const target = session.target ?? defaultTarget;
         await deleteSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
           harnessId: session.harnessId,
@@ -1000,22 +934,18 @@ async function invoke(method, params) {
       return {};
     case 'session/delete':
       if (session.active) throw new ProtocolError('Session is busy');
-      if (session.mode === 'dispatcher') {
-        if (session.created !== false) {
-          const target = session.target ?? defaultTarget;
-          await deleteSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
-            harnessId: session.harnessId,
-            project: target.project,
-            repository: target.repository,
-            compartment: target.compartment,
-            policyRevision: target.policyRevision,
-          });
-        }
-        if (session.t3ThreadId) {
-          removeThreadSession(threadRegistryPath, session.t3ThreadId, session.dispatcherSessionId ?? sessionId);
-        }
-      } else {
-        run('discard', sessionId);
+      if (session.created !== false) {
+        const target = session.target ?? defaultTarget;
+        await deleteSession(dispatcherConfig, session.dispatcherSessionId ?? sessionId, {
+          harnessId: session.harnessId,
+          project: target.project,
+          repository: target.repository,
+          compartment: target.compartment,
+          policyRevision: target.policyRevision,
+        });
+      }
+      if (session.t3ThreadId) {
+        removeThreadSession(threadRegistryPath, session.t3ThreadId, session.dispatcherSessionId ?? sessionId);
       }
       sessions.delete(sessionId);
       return {};
@@ -1032,14 +962,10 @@ async function invoke(method, params) {
         if (!blocks.every(part => part?.type === 'text' && typeof part.text === 'string')) {
           throw new ProtocolError('Only text prompts are supported');
         }
-        const effectiveSessionId = session.mode === 'dispatcher'
-          ? (session.dispatcherSessionId ?? sessionId)
-          : sessionId;
-        const previewConfig = session.mode === 'dispatcher'
-          ? { mode: 'dispatcher', dispatcher: dispatcherConfig, previewOrigin }
-          : { mode: 'ap', ap, home, previewOrigin };
+        const effectiveSessionId = session.dispatcherSessionId ?? sessionId;
+        const previewConfig = { dispatcher: dispatcherConfig, previewOrigin };
         result = runPreview(previewConfig, effectiveSessionId, command, update, cancel.signal, disconnect.signal);
-      } else if (session.mode === 'dispatcher') {
+      } else {
         if (session.authError) {
           update({
             sessionUpdate: 'agent_message_chunk',
@@ -1047,7 +973,7 @@ async function invoke(method, params) {
           });
           return { stopReason: 'refusal' };
         }
-        const { message, attachments } = extractPromptAndAttachments(blocks, true);
+        const { message, attachments } = extractPromptAndAttachments(blocks);
         result = (async () => {
           const sessionHarness = session.harness ?? harness;
           let effectiveSessionId = session.dispatcherSessionId ?? sessionId;
@@ -1237,9 +1163,6 @@ async function invoke(method, params) {
           }
           return outcome;
         })();
-      } else {
-        const { message } = extractPromptAndAttachments(blocks, false);
-        result = prompt({ ap, home, model: session.modelId, previewOrigin }, sessionId, message, update, cancel.signal, disconnect.signal);
       }
       session.active = { cancel, result };
       try {
