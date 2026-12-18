@@ -308,7 +308,7 @@ const threadRegistryPath = resolveThreadRegistryPath(home, process.env);
 let initialized = false;
 let interactive = false;
 
-async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
+async function refreshCatalog(target = defaultTarget, targetHarness = harness, { allowEmpty = false } = {}) {
   const fallbackFor = () => (targetHarness === harness ? catalog : staticModelsFor(models, targetHarness));
   try {
     const live = await discoverModels(dispatcherConfig, targetHarness, target);
@@ -322,6 +322,9 @@ async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
     if (fallback.models.length > 0) {
       return fallback;
     }
+    if (allowEmpty) {
+      return live;
+    }
     throw new ProtocolError(
       `No models available for harness ${targetHarness} from Agent Plane dispatcher`,
       -32000,
@@ -332,6 +335,9 @@ async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
     }
     const fallback = fallbackFor();
     if (fallback.models.length === 0) {
+      if (allowEmpty) {
+        return fallback;
+      }
       if (err instanceof ProtocolError && err.code === -32000) {
         throw err;
       }
@@ -554,7 +560,7 @@ async function invoke(method, params) {
     }
     initialized = true;
     interactive = params.clientInfo?.name === 't3-code';
-    await refreshCatalog();
+    await refreshCatalog(defaultTarget, harness, { allowEmpty: true });
     return {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
