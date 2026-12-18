@@ -309,18 +309,32 @@ let initialized = false;
 let interactive = false;
 
 async function refreshCatalog(target = defaultTarget, targetHarness = harness) {
+  const fallbackFor = () => (targetHarness === harness ? catalog : staticModelsFor(models, targetHarness));
   try {
     const live = await discoverModels(dispatcherConfig, targetHarness, target);
-    if (target === defaultTarget && targetHarness === harness && live.models.length > 0) {
-      catalog = live;
+    if (live.models.length > 0) {
+      if (target === defaultTarget && targetHarness === harness) {
+        catalog = live;
+      }
+      return live;
     }
-    return live;
+    const fallback = fallbackFor();
+    if (fallback.models.length > 0) {
+      return fallback;
+    }
+    throw new ProtocolError(
+      `No models available for harness ${targetHarness} from Agent Plane dispatcher`,
+      -32000,
+    );
   } catch (err) {
     if (err instanceof ProtocolError && (err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 422)) {
       throw err;
     }
-    const fallback = targetHarness === harness ? catalog : staticModelsFor(models, targetHarness);
+    const fallback = fallbackFor();
     if (fallback.models.length === 0) {
+      if (err instanceof ProtocolError && err.code === -32000) {
+        throw err;
+      }
       const detail = err?.cause?.code || err?.code || err?.message || 'unreachable';
       throw new ProtocolError(
         `Cannot reach Agent Plane dispatcher at ${dispatcherConfig.dispatcherUrl}: ${detail}`,
@@ -879,7 +893,9 @@ async function invoke(method, params) {
         if (typeof nextThinking !== 'string' || !nextThinking.trim()) {
           throw new ProtocolError('Unsupported option');
         }
-        await validateSelection(session.modelId, nextThinking, target, sessionHarness);
+        const effectiveModel = session.modelId ?? sessionCatalog.defaultModelId ?? sessionCatalog.models[0]?.modelId;
+        await validateSelection(effectiveModel, nextThinking, target, sessionHarness);
+        session.modelId = effectiveModel;
         session.thinkingLevel = nextThinking;
         session.explicitThinking = true;
         if (session.t3ThreadId && session.dispatcherSessionId) {
