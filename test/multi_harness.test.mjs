@@ -574,6 +574,9 @@ test('image attachments forward base64 data:image/* URIs and reject external URL
 
 test('html_preview and html_render enforce inline-only HTML and reject external/local image URLs', { timeout: 10000 }, async t => {
   assert.equal(validateInlineHtml(`<p>ok</p><img src="${PNG_DATA_URI}">`).ok, true);
+  assert.equal(validateInlineHtml(
+    `<!doctype html><div class="kpi" data-ratio="4/4">4/4</div><p>Requests / s and data = "4/4" and url(foo/bar)</p><script>const data = "4/4"; const src = "Requests / s";</script>`
+  ).ok, true);
   assert.equal(validateImageDataUri(PNG_DATA_URI).mediaType, 'image/png');
 
   for (const badPayload of [
@@ -587,6 +590,7 @@ test('html_preview and html_render enforce inline-only HTML and reject external/
     '<img src="./local.png">',
     '<img src="&#104;ttps://evil.example/entity.png">',
     '<img srcset="https://evil.example/a.png 1x">',
+    '<object data="/etc/passwd"></object>',
     '<div style="background: url(https://evil.example/bg.png)"></div>',
     '<style>@import "https://evil.example/x.css";</style>',
     '<link rel="stylesheet" href="https://evil.example/a.css">',
