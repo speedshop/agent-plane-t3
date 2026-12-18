@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   cancelActiveInvocations,
+  createLifecycleActivity,
   createSession,
   deleteSession,
   discoverModels,
@@ -1054,6 +1055,7 @@ async function invoke(method, params) {
         const { message, attachments } = extractPromptAndAttachments(blocks);
         result = (async () => {
           const sessionHarness = session.harness ?? harness;
+          const lifecycleActivity = createLifecycleActivity(update, { harness: sessionHarness });
           let effectiveSessionId = session.dispatcherSessionId ?? sessionId;
           let createdSession = null;
           let createdFreshSession = false;
@@ -1063,6 +1065,13 @@ async function invoke(method, params) {
             const registrySource = handoffInfo?.sourceThreadId
               ? lookupThreadSession(threadRegistryPath, handoffInfo.sourceThreadId)
               : null;
+            const initialPhase = session.forkFromSessionId || (handoffInfo?.kind === 'fork' && registrySource?.dispatcherSessionId)
+              ? { phase: 'forking_session', label: `Forking ${sessionHarness} session…` }
+              : (handoffInfo?.kind === 'handoff' && registrySource?.dispatcherSessionId
+                ? { phase: 'handing_off_session', label: `Handing off to ${sessionHarness}…` }
+                : { phase: 'starting_session', label: `Launching ${sessionHarness}…` });
+            lifecycleActivity.setBootPhase(initialPhase.phase, initialPhase.label);
+            try {
 
             if (session.forkFromSessionId) {
               const forked = await forkSession(dispatcherConfig, session.forkFromSessionId, {
@@ -1183,6 +1192,10 @@ async function invoke(method, params) {
                 target,
               });
             }
+            } catch (err) {
+              lifecycleActivity.finish(false);
+              throw err;
+            }
           }
           let outcome;
           try {
@@ -1200,6 +1213,7 @@ async function invoke(method, params) {
                 sessionState: session,
                 createdSession,
                 t3McpProxy: session.t3McpProxy,
+                lifecycleActivity,
                 onTitleEmitted: () => {
                   session.titleEmitted = true;
                 },

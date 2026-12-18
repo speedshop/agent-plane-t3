@@ -202,12 +202,19 @@ test('T3 host-tool guidance is omitted without rewriting the user request or pla
     ],
   };
   send(2, 'session/prompt', request);
-  assert.equal((await next()).params.update.sessionUpdate, 'tool_call');
-  await next();
-  assert.equal((await next()).params.update.content.text, 'app context\n' + mode + '\n\n' + user);
+  const updates = [];
   let reply = await next();
-  while (reply.method === 'session/update') reply = await next();
+  while (reply.method === 'session/update') {
+    updates.push(reply.params.update);
+    reply = await next();
+  }
   assert.equal(reply.result.stopReason, 'end_turn');
+  assert.ok(updates.some(u => u.sessionUpdate === 'tool_call'));
+  const message = updates
+    .filter(u => u.sessionUpdate === 'agent_message_chunk')
+    .map(u => u.content?.text ?? '')
+    .join('');
+  assert.equal(message, 'app context\n' + mode + '\n\n' + user);
 });
 
 test('pasted runtime and instruction examples in follow-ups stay literal', { timeout: 5000 }, async t => {
