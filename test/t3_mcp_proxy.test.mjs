@@ -82,6 +82,87 @@ describe('T3McpProxy', () => {
     assert.throws(() => proxy.sanitizeArguments('html_render', { path: '/etc/passwd' }));
   });
 
+  test('listTools filters disallowed tools and strips cross-thread/path keys from schemas', async () => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (body.method === 'initialize') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }));
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'tools/list') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: 'delegate_task',
+                  description: 'Disallowed orchestration tool',
+                  inputSchema: { type: 'object', properties: {} },
+                },
+                {
+                  name: 't3_queue',
+                  description: 'Queue tool',
+                  inputSchema: {
+                    type: 'object',
+                    properties: {
+                      threadId: { type: 'string' },
+                      action: { type: 'string', enum: ['list', 'read', 'enqueue', 'clear'] },
+                    },
+                    required: ['threadId', 'action'],
+                  },
+                },
+                {
+                  name: 'html_render',
+                  description: 'Render HTML',
+                  inputSchema: {
+                    type: 'object',
+                    properties: {
+                      html: { type: 'string' },
+                      path: { type: 'string' },
+                      environmentId: { type: 'string' },
+                    },
+                    required: ['html'],
+                  },
+                },
+              ],
+            },
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const proxy = new T3McpProxy({ endpoint: `http://127.0.0.1:${port}/mcp`, authorization: 'Bearer tok' });
+      const tools = await proxy.listTools();
+      assert.deepEqual(tools.map(t => t.name), ['t3_queue', 'html_render']);
+      const queue = tools.find(t => t.name === 't3_queue');
+      assert.equal(queue.inputSchema.properties.threadId, undefined);
+      assert.deepEqual(queue.inputSchema.properties.action.enum, ['list', 'read']);
+      assert.deepEqual(queue.inputSchema.required, ['action']);
+      const render = tools.find(t => t.name === 'html_render');
+      assert.equal(render.inputSchema.properties.path, undefined);
+      assert.equal(render.inputSchema.properties.environmentId, undefined);
+    } finally {
+      server.close();
+    }
+  });
+
   test('parses SSE MCP responses and forwards Mcp-Session-Id', async () => {
     const seenSessionIds = [];
     const server = http.createServer((req, res) => {
