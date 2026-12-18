@@ -314,8 +314,10 @@ if (!target.configured && !E2E_REQUIRED) {
             assert.equal(initRes.result.protocolVersion, 1);
             assert.equal(initRes.result.agentInfo?.name, 'agent-plane-t3');
             assert.equal(initRes.result.agentInfo?.title, HARNESS_TITLES[harness]);
+            assert.equal(initRes.result.agentCapabilities?.loadSession, true);
             assert.equal(initRes.result.agentCapabilities?.promptCapabilities?.image, true);
             assert.deepEqual(initRes.result.agentCapabilities?.sessionCapabilities, {
+              list: {},
               resume: {},
               close: {},
               delete: {},
