@@ -1,0 +1,263 @@
+apps/server/src/terminal/NodePtyAdapter.ts --- 1/2 --- TypeScript
+ 10  10 import * as HostProcess from "@t3tools/shared/HostProcess";
+ 11  11 
+ 12  12 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+ ..  13 import { isAgentPlaneWorkspace, resolveTerminalAttachCommand } from "../agentPlaneSandbox.ts";
+ 13  14 
+ 14  15 export class NodePtyModuleLoadError extends Schema.TaggedError<NodePtyModuleLoadError>()(
+ 15  16   "NodePtyModuleLoadError",
+
+apps/server/src/terminal/NodePtyAdapter.ts --- 2/2 --- TypeScript
+354         platform === "win32" && inp  355         platform === "win32" && inp
+... ut.env["TERM"] === undefined         ... ut.env["TERM"] === undefined
+355           ? { ...input.env, TERM: "  356           ? { ...input.env, TERM: "
+... xterm-256color" }                    ... xterm-256color" }
+356           : input.env;               357           : input.env;
+...                                      358       const apAttach = isAgentPlane
+...                                      ... Workspace(input.cwd)
+...                                      359         ? yield* Effect.promise(() 
+...                                      ... => resolveTerminalAttachCommand(inp
+...                                      ... ut.cwd)).pipe(
+...                                      360             Effect.orElseSucceed(()
+...                                      ...  => null),
+...                                      361           )
+...                                      362         : null;
+...                                      363       const effectiveShell = apAtta
+...                                      ... ch?.shell ?? input.shell;
+...                                      364       const effectiveArgs = apAttac
+...                                      ... h?.args ?? input.args ?? [];
+357       const ptyProcess = yield* Eff  365       const ptyProcess = yield* Eff
+... ect.try({                            ... ect.try({
+358         try: () => {                 366         try: () => {
+359           const nativeProcess = nod  367           const nativeProcess = nod
+... ePty.spawn(input.shell, input.args   ... ePty.spawn(effectiveShell, effectiv
+... ?? [], {                             ... eArgs, {
+360             cwd: input.cwd,          368             cwd: input.cwd,
+361             cols: input.cols,        369             cols: input.cols,
+362             rows: input.rows,        370             rows: input.rows,
+
+apps/server/src/vcs/GitVcsDriverCore.ts --- 1/2 --- TypeScript
+   1    1 // oxlint-disable effecttsgo/node-builtin-import -- index swaps hold Git's lock and review copies need ctime, unavailable in Effect FileSystem
+   2    2 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+   .    3 import { isAgentPlaneWorkspace, runSandboxCommand } from "../agentPlaneSandbox.ts";
+   3    4 import * as NodeBuffer from "node:buffer";
+   4    5 import * as NodeFS from "node:fs";
+   5    6 
+
+apps/server/src/vcs/GitVcsDriverCore.ts --- 2/2 --- TypeScript
+1708 1709       const appendTruncationMarker = input.appendTruncationMarker ?? false;
+1709 1710 
+1710 1711       const runGitCommand = Effect.fn("runGitCommand")(function* () {
+.... 1712         if (isAgentPlaneWorkspace(commandInput.cwd)) {
+.... 1713           const stdinStr =
+.... 1714             typeof input.stdin === "string"
+.... 1715               ? input.stdin
+.... 1716               : input.stdin !== undefined
+.... 1717                 ? Buffer.from(input.stdin).toString("utf8")
+.... 1718                 : undefined;
+.... 1719           const remote = yield* Effect.tryPromise({
+.... 1720             try: () => runSandboxCommand(commandInput.cwd, "git", commandInput.args, stdinStr),
+.... 1721             catch: (cause) =>
+.... 1722               new GitCommandError({
+.... 1723                 ...gitCommandContext(commandInput),
+.... 1724                 detail: "Failed to run remote Agent Plane sandbox git command.",
+.... 1725                 cause,
+.... 1726               }),
+.... 1727           });
+.... 1728           if (!input.allowNonZeroExit && remote.exitCode !== 0) {
+.... 1729             const reason = classifyGitFailure(remote.stderr);
+.... 1730             return yield* new GitCommandError({
+.... 1731               ...gitCommandContext(commandInput),
+.... 1732               ...(reason === null ? {} : { reason }),
+.... 1733               detail: gitFailureDetail(reason),
+.... 1734               exitCode: remote.exitCode,
+.... 1735               stdoutLength: remote.stdout.length,
+.... 1736               stderrLength: remote.stderr.length,
+.... 1737             });
+.... 1738           }
+.... 1739           return {
+.... 1740             exitCode: remote.exitCode,
+.... 1741             stdout: remote.stdout,
+.... 1742             stderr: remote.stderr,
+.... 1743             stdoutTruncated: false,
+.... 1744             stderrTruncated: false,
+.... 1745           } satisfies GitVcsDriver.ExecuteGitResult;
+.... 1746         }
+1711 1747         // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
+1712 1748         const prePush =
+1713 1749           input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
+
+apps/server/src/vcs/VcsDriverRegistry.ts --- 1/2 --- TypeScript
+ 13  13 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
+ 14  14 import * as VcsDriver from "./VcsDriver.ts";
+ 15  15 import * as VcsProcess from "./VcsProcess.ts";
+ ..  16 import { isAgentPlaneWorkspace } from "../agentPlaneSandbox.ts";
+ 16  17 
+ 17  18 const DETECTION_CACHE_CAPACITY = 2_048;
+ 18  19 // Cached hits still stat disk, so the TTL bounds only undetectable changes.
+
+apps/server/src/vcs/VcsDriverRegistry.ts --- 2/2 --- TypeScript
+119 120   };
+120 121 
+121 122   const readDiskState = (cwd: string, repository: VcsRepositoryIdentity) =>
+... 123     isAgentPlaneWorkspace(cwd)
+... 124       ? Effect.succeed({ gitEntries: [true], repositoryOnDisk: true })
+122 125       : Effect.all({
+123 126           gitEntries: Effect.forEach(foldersBelowRoot(cwd, repository.rootPath), (folder) =>
+124 127             fileSystem.exists(path.join(folder, ".git")),
+125 128           ),
+
+apps/server/src/vcs/VcsProcess.ts --- 1/2 --- TypeScript
+ 26  26 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
+ 27  27 import * as ServerConfig from "../config.ts";
+ 28  28 import * as ProcessRunner from "../processRunner.ts";
+ ..  29 import { isAgentPlaneWorkspace, runSandboxCommand } from "../agentPlaneSandbox.ts";
+ 29  30 
+ 30  31 export interface VcsProcessInput {
+ 31  32   readonly operation: string;
+
+apps/server/src/vcs/VcsProcess.ts --- 2/2 --- TypeScript
+293 294     input: VcsProcessInput,
+294 295     baseError: VcsProcessErrorContext,
+295 296   ) {
+... 297     if (isAgentPlaneWorkspace(input.cwd)) {
+... 298       const remote = yield* Effect.tryPromise({
+... 299         try: () => runSandboxCommand(input.cwd, input.command, input.args, input.stdin),
+... 300         catch: (cause) =>
+... 301           new VcsProcessSpawnError({
+... 302             ...baseError,
+... 303             detail: cause instanceof Error ? cause.message : String(cause),
+... 304             cause,
+... 305           }),
+... 306       });
+... 307       return {
+... 308         code: ChildProcessSpawner.ExitCode(remote.exitCode),
+... 309         stdout: remote.stdout,
+... 310         stderr: remote.stderr,
+... 311         stdoutTruncated: false,
+... 312         stderrTruncated: false,
+... 313       };
+... 314     }
+... 315 
+296 316     let failedExit = false;
+297 317     const execution = processRunner
+
+apps/server/src/workspace/WorkspaceEntries.ts --- 1/2 --- TypeScript
+ 32  32 import * as VcsProcess from "../vcs/VcsProcess.ts";
+ 33  33 import * as WorkspacePaths from "./WorkspacePaths.ts";
+ 34  34 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
+ ..  35 import { isAgentPlaneWorkspace, listSandboxDirectory } from "../agentPlaneSandbox.ts";
+ 35  36 
+ 36  37 export class WorkspaceEntriesWindowsPathUnsupportedError extends Schema.TaggedError<WorkspaceEntriesWindowsPathUnsupportedError>()(
+ 37  38   "WorkspaceEntriesWindowsPathUnsupportedError",
+
+apps/server/src/workspace/WorkspaceEntries.ts --- 2/2 --- TypeScript
+450 451   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
+451 452     function* (input) {
+452 453       const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+... 454       if (isAgentPlaneWorkspace(normalizedCwd)) {
+... 455         const remoteEntries = yield* Effect.tryPromise({
+... 456           try: () => listSandboxDirectory(normalizedCwd, input.directoryPath),
+... 457           catch: (cause) =>
+... 458             new WorkspaceEntriesReadDirectoryError({
+... 459               cwd: normalizedCwd,
+... 460               partialPath: input.directoryPath ?? "",
+... 461               parentPath: normalizedCwd,
+... 462               cause,
+... 463             }),
+... 464         });
+... 465         return {
+... 466           entries: remoteEntries,
+... 467           truncated: false,
+... 468         } satisfies ProjectListEntriesResult;
+... 469       }
+453 470       if (input.directoryPath !== undefined) {
+454 471         const directoryPath = input.directoryPath;
+455 472         const toError = (cause: unknown) =>
+
+apps/server/src/workspace/WorkspaceFileSystem.ts --- 1/4 --- TypeScript
+ 30  30 import * as WorkspacePaths from "./WorkspacePaths.ts";
+ 31  31 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
+ 32  32 import { toHostDrivePath } from "./hostDrivePath.ts";
+ ..  33 import {
+ ..  34   isAgentPlaneSandboxPath,
+ ..  35   isAgentPlaneWorkspace,
+ ..  36   readSandboxFile,
+ ..  37   writeSandboxFile,
+ ..  38 } from "../agentPlaneSandbox.ts";
+ 33  39 
+ 34  40 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+ 35  41 // Reading a file whose bytes never arrive (macOS evicted it to iCloud and the sync is stalled) holds a
+
+apps/server/src/workspace/WorkspaceFileSystem.ts --- 2/4 --- TypeScript
+207 213     ).pipe(Effect.timeout(FILE_READ_TIMEOUT));
+208 214 
+209 215   const metadataForPath = Effect.fnUntraced(function* (requestedPath: string) {
+... 216     if (isAgentPlaneSandboxPath(requestedPath)) {
+... 217       const remote = yield* Effect.tryPromise({
+... 218         try: () => readSandboxFile("/workspace/repo", requestedPath),
+... 219         catch: () => new Error("remote metadata unavailable"),
+... 220       }).pipe(Effect.orElseSucceed(() => ({ exists: false, contents: "", byteLength: 0 })));
+... 221       if (!remote.exists) return null;
+... 222       return {
+... 223         kind: "file",
+... 224         byteLength: remote.byteLength,
+... 225       } satisfies FilesystemEntryMetadata;
+... 226     }
+210 227     const expandedPath = expandHomePath(
+211 228       yield* toHostPath(requestedPath),
+212 229       yield* HostProcess.HomeDirectory,
+
+apps/server/src/workspace/WorkspaceFileSystem.ts --- 3/4 --- TypeScript
+424 441   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
+425 442     "WorkspaceFileSystem.readFile",
+426 443   )(function* (input) {
+... 444     if (isAgentPlaneWorkspace(input.cwd) || isAgentPlaneSandboxPath(input.relativePath)) {
+... 445       const targetCwd = isAgentPlaneWorkspace(input.cwd) ? input.cwd : "/workspace/repo";
+... 446       const remote = yield* Effect.tryPromise({
+... 447         try: () => readSandboxFile(targetCwd, input.relativePath),
+... 448         catch: (cause) =>
+... 449           new WorkspaceFileSystemOperationError({
+... 450             workspaceRoot: input.cwd,
+... 451             relativePath: input.relativePath,
+... 452             resolvedPath: input.relativePath,
+... 453             operationPath: input.relativePath,
+... 454             operation: "read",
+... 455             cause,
+... 456           }),
+... 457       });
+... 458       return {
+... 459         relativePath: input.relativePath,
+... 460         contents: remote.contents,
+... 461         byteLength: remote.byteLength,
+... 462         truncated: false,
+... 463         exists: remote.exists,
+... 464       };
+... 465     }
+... 466 
+427 467     const target = yield* resolveReadTarget(input);
+428 468     const absentResult = {
+
+apps/server/src/workspace/WorkspaceFileSystem.ts --- 4/4 --- TypeScript
+649 689   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
+650 690     "WorkspaceFileSystem.writeFile",
+651 691   )(function* (input) {
+... 692     if (isAgentPlaneWorkspace(input.cwd)) {
+... 693       yield* Effect.tryPromise({
+... 694         try: () => writeSandboxFile(input.cwd, input.relativePath, input.contents),
+... 695         catch: (cause) =>
+... 696           new WorkspaceFileSystemOperationError({
+... 697             workspaceRoot: input.cwd,
+... 698             relativePath: input.relativePath,
+... 699             resolvedPath: input.relativePath,
+... 700             operationPath: input.relativePath,
+... 701             operation: "write-file",
+... 702             cause,
+... 703           }),
+... 704       });
+... 705       return { relativePath: input.relativePath };
+... 706     }
+... 707 
+652 708     yield* knownWorkspaces.assertContains(input.cwd);
+653 709     const target = yield* resolveWriteTarget(input);
+
