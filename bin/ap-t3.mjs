@@ -10,7 +10,10 @@ import {
   deleteSession,
   discoverModels,
   forkSession,
+  getSession,
+  getTranscript,
   handoffSession,
+  listSessions,
   promptDispatcher,
   readOperatorPrivateKey,
   readOperatorToken,
@@ -542,8 +545,9 @@ async function invoke(method, params) {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },
       agentCapabilities: {
+        loadSession: true,
         promptCapabilities: { image: true, embeddedContext: true },
-        sessionCapabilities: { resume: {}, close: {}, delete: {}, fork: {} },
+        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {}, fork: {} },
       },
       authMethods: [],
     };
@@ -606,39 +610,73 @@ async function invoke(method, params) {
     return { ...buildSetup(sessionCatalog, requestedModel, requestedThinking), sessionId };
   }
   if (!method.startsWith('session/')) throw new ProtocolError('Method not found', -32601);
+  if (method === 'session/list') {
+    const listed = await listSessions(dispatcherConfig);
+    const filterCwd = typeof params?.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : null;
+    const filterTarget = filterCwd ? resolveTargetFromCwd(filterCwd, defaultTarget) : null;
+    const items = [];
+    for (const row of listed) {
+      const sid = row.session_id ?? row.sessionId;
+      if (typeof sid !== 'string' || !/^[a-f0-9]{32}$/.test(sid)) continue;
+      if (row.harness && row.harness !== harness) continue;
+      if (filterTarget?.project && row.project && row.project !== filterTarget.project) continue;
+      items.push({
+        sessionId: sid,
+        cwd: filterCwd ?? defaultTarget?.cwd ?? process.cwd(),
+        title: row.title ?? `${row.harness ?? harness} — ${row.project ?? 'scratch'}`,
+        updatedAt: row.updated_at ?? row.created_at ?? null,
+      });
+    }
+    return { sessions: items };
+  }
   const { sessionId } = params;
   validateId(sessionId);
-  if (method === 'session/resume') {
+  if (method === 'session/resume' || method === 'session/load') {
     const existing = sessions.get(sessionId);
-    const sessionHarness = existing?.harness ?? harness;
-    const target = existing?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
-    const sessionCatalog = await refreshCatalog(target, sessionHarness);
     const incomingThreadId = extractT3ThreadId(params);
+    const registryEntry = !existing && incomingThreadId ? lookupThreadSession(threadRegistryPath, incomingThreadId) : null;
+    const preResolvedHarness = existing?.harness ?? registryEntry?.harness ?? harness;
+    const useRegistry = Boolean(
+      registryEntry?.dispatcherSessionId &&
+      (!registryEntry.harness || registryEntry.harness === preResolvedHarness),
+    );
+    const lookupSessionId = useRegistry ? registryEntry.dispatcherSessionId : sessionId;
+    const remote = !existing && !useRegistry
+      ? await getSession(dispatcherConfig, lookupSessionId).catch(() => null)
+      : null;
+    const sessionHarness = existing?.harness ?? (remote?.harness && Object.hasOwn(HARNESSES, remote.harness) ? remote.harness : preResolvedHarness);
+    const baseTarget = existing?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
+    const target = remote
+      ? {
+          project: remote.project ?? baseTarget.project,
+          repository: remote.repository ?? baseTarget.repository,
+          template: remote.template ?? baseTarget.template,
+          compartment: remote.compartment ?? baseTarget.compartment,
+          policyRevision: remote.policy_revision ?? baseTarget.policyRevision,
+        }
+      : baseTarget;
+    const sessionCatalog = await refreshCatalog(target, sessionHarness);
     if (!existing) {
-      const registryEntry = incomingThreadId ? lookupThreadSession(threadRegistryPath, incomingThreadId) : null;
-      const useRegistry = Boolean(
-        registryEntry?.dispatcherSessionId &&
-        (!registryEntry.harness || registryEntry.harness === sessionHarness),
-      );
-      const resolvedDispatcherSessionId = useRegistry ? registryEntry.dispatcherSessionId : sessionId;
+      const resolvedDispatcherSessionId = lookupSessionId;
       const defaultEntry = sessionCatalog.models.find(m => m.modelId === sessionCatalog.defaultModelId) ?? sessionCatalog.models[0];
+      const hydratedModelId = remote?.model_id ?? ((useRegistry && registryEntry.modelId) ? registryEntry.modelId : defaultEntry?.modelId);
       const resumedSession = {
         dispatcherSessionId: resolvedDispatcherSessionId,
         created: true,
         hasCompletedTurn: true,
         harness: sessionHarness,
-        harnessId: useRegistry ? (registryEntry.harnessId ?? null) : null,
-        sandboxId: null,
-        sandboxEndpointId: null,
+        harnessId: remote?.harness_id ?? (useRegistry ? (registryEntry.harnessId ?? null) : null),
+        sandboxId: remote?.sandbox_id ?? null,
+        sandboxEndpointId: remote?.sandbox_endpoint_id ?? null,
         t3ThreadId: incomingThreadId,
-        modelId: (useRegistry && registryEntry.modelId) ? registryEntry.modelId : defaultEntry?.modelId,
+        modelId: hydratedModelId,
         thinkingLevel: (useRegistry && registryEntry.thinkingLevel) ? registryEntry.thinkingLevel : defaultEntry?.defaultThinkingLevel,
         target: {
-          project: sessionCatalog.project ?? target.project,
-          repository: target.repository,
-          template: target.template,
-          compartment: sessionCatalog.compartment ?? target.compartment,
-          policyRevision: sessionCatalog.policyRevision ?? target.policyRevision,
+          project: remote?.project ?? sessionCatalog.project ?? target.project,
+          repository: remote?.repository ?? target.repository,
+          template: remote?.template ?? target.template,
+          compartment: remote?.compartment ?? sessionCatalog.compartment ?? target.compartment,
+          policyRevision: remote?.policy_revision ?? sessionCatalog.policyRevision ?? target.policyRevision,
         },
         skills: Array.isArray(sessionCatalog.skills) ? sessionCatalog.skills : [],
         cursor: { lastSequence: 0 },
@@ -673,6 +711,24 @@ async function invoke(method, params) {
       }
     }
     const resumed = sessions.get(sessionId);
+    if (method === 'session/load') {
+      const entries = await getTranscript(dispatcherConfig, resumed.dispatcherSessionId ?? sessionId).catch(() => []);
+      for (const entry of entries) {
+        const text = typeof entry.content === 'string' ? entry.content : (typeof entry.text === 'string' ? entry.text : '');
+        if (!text) continue;
+        if (entry.role === 'user') {
+          send('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } },
+          });
+        } else if (entry.role === 'assistant') {
+          send('session/update', {
+            sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+          });
+        }
+      }
+    }
     return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
   }
   if (method === 'session/fork') {
