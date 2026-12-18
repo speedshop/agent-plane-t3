@@ -525,3 +525,51 @@ test('promptDispatcher survives quiet snapshot SSE polls behind nginx when X-Acc
   assert.equal(chunks.join(''), 'SURVIVED_QUIET_POLL');
   assert.ok(polls >= 3, `expected multiple snapshot polls across quiet period, got ${polls}`);
 });
+
+test('promptDispatcher exits promptly when state_change reports session ended mid-invocation (R8-002 / R9-003)', { timeout: 5000 }, async t => {
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess8/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_8' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess8/events') {
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      let body = '';
+      if (after < 1) {
+        body = [
+          `id: 1\nevent: state_change\ndata: ${JSON.stringify({ sequence: 1, type: 'state_change', state: 'running' })}\n\n`,
+          `id: 2\nevent: state_change\ndata: ${JSON.stringify({ sequence: 2, type: 'state_change', state: 'ended', reason: 'session_ended' })}\n\n`,
+        ].join('');
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+  const watchdog = setTimeout(() => disconnect.abort(), 1200);
+  try {
+    await assert.rejects(
+      promptDispatcher(
+        { dispatcherUrl: url, retryWindowMs: 2_000, streamReconnectWindowMs: 2_000, streamIdleTimeoutMs: 5_000 },
+        'sess8',
+        { message: 'sleep 130', model: 'claude-haiku-5-5' },
+        () => {},
+        cancel.signal,
+        disconnect.signal,
+      ),
+      /session ended/i,
+    );
+  } finally {
+    clearTimeout(watchdog);
+  }
+});
