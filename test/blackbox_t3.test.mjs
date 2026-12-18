@@ -839,7 +839,12 @@ if (!target.configured && !E2E_REQUIRED) {
         });
         await new Promise(resolve => mcpServer.listen(0, '127.0.0.1', resolve));
         const mcpAddr = mcpServer.address();
-        const mcpServers = [{ type: 'http', name: 't3-code', url: `http://127.0.0.1:${mcpAddr.port}/mcp` }];
+        const mcpServers = [{
+          type: 'http',
+          name: 't3-code',
+          url: `http://127.0.0.1:${mcpAddr.port}/mcp`,
+          headers: [{ name: 'Authorization', value: 'Bearer test-token' }],
+        }];
         let verifiedHarnesses = 0;
         try {
           for (const harness of ['pi', 'claude', 'codex']) {
