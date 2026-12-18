@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -798,6 +799,47 @@ if (!target.configured && !E2E_REQUIRED) {
 
       await oaths.verify(['T3-HTML-PREVIEW-AND-RENDER'], 'blackbox_html_preview_and_render', async () => {
         const scratchHome = createScratchHome(target);
+        const mcpServer = createServer((req, res) => {
+          let raw = '';
+          req.on('data', chunk => { raw += chunk; });
+          req.on('end', () => {
+            const body = raw ? JSON.parse(raw) : {};
+            let result = {};
+            if (body.method === 'initialize') {
+              result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 't3-code', version: '0.1.0' } };
+            } else if (body.method === 'tools/list') {
+              result = {
+                tools: [
+                  {
+                    name: 'html_preview',
+                    description: 'Preview inline HTML',
+                    inputSchema: {
+                      type: 'object',
+                      properties: { title: { type: 'string' }, html: { type: 'string' } },
+                      required: ['html'],
+                    },
+                  },
+                  {
+                    name: 'html_render',
+                    description: 'Render inline HTML',
+                    inputSchema: {
+                      type: 'object',
+                      properties: { title: { type: 'string' }, html: { type: 'string' } },
+                      required: ['html'],
+                    },
+                  },
+                ],
+              };
+            } else if (body.method === 'tools/call') {
+              result = { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? 1, result }));
+          });
+        });
+        await new Promise(resolve => mcpServer.listen(0, '127.0.0.1', resolve));
+        const mcpAddr = mcpServer.address();
+        const mcpServers = [{ type: 'http', name: 't3-code', url: `http://127.0.0.1:${mcpAddr.port}/mcp` }];
         let verifiedHarnesses = 0;
         try {
           for (const harness of ['pi', 'claude', 'codex']) {
@@ -810,7 +852,7 @@ if (!target.configured && !E2E_REQUIRED) {
               });
               assert.equal(initRes.error, undefined);
 
-              const newRes = await acp.request('session/new', {});
+              const newRes = await acp.request('session/new', { mcpServers });
               assert.equal(newRes.error, undefined);
               sessionId = newRes.result.sessionId;
 
@@ -877,6 +919,7 @@ if (!target.configured && !E2E_REQUIRED) {
             }
           }
         } finally {
+          mcpServer.close();
           scratchHome.cleanup();
         }
         assert.equal(verifiedHarnesses, 3, `expected all 3 harnesses (pi, claude, codex) verified for HTML policy, got ${verifiedHarnesses}`);
