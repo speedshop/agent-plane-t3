@@ -1,3 +1,27 @@
+diff --git a/apps/server/src/environment/RemoteOpenTargets.ts b/apps/server/src/environment/RemoteOpenTargets.ts
+index 98c9391e..f002d620 100644
+--- a/apps/server/src/environment/RemoteOpenTargets.ts
++++ b/apps/server/src/environment/RemoteOpenTargets.ts
+@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ 
+ import * as ProcessRunner from "../processRunner.ts";
++import { hasAgentPlaneClientConfig } from "../agentPlaneSandbox.ts";
+ import { makeStaleWhileRevalidate } from "./staleWhileRevalidate.ts";
+ 
+ const SSH_PORT = 22;
+@@ -122,9 +123,11 @@ export const make = Effect.gen(function* () {
+ 
+   return RemoteOpenTargets.of({
+     resolveTargets: Effect.fn("RemoteOpenTargets.resolveTargets")(function () {
++      if (hasAgentPlaneClientConfig()) return Effect.succeed([]);
+       return cachedTargets.read;
+     }),
+     resolveSettledTargets: Effect.fn("RemoteOpenTargets.resolveSettledTargets")(function () {
++      if (hasAgentPlaneClientConfig()) return Effect.succeed([]);
+       return cachedTargets.settled;
+     }),
+   });
 diff --git a/apps/server/src/terminal/NodePtyAdapter.ts b/apps/server/src/terminal/NodePtyAdapter.ts
 index 63d4350d..f7bdfb68 100644
 --- a/apps/server/src/terminal/NodePtyAdapter.ts
