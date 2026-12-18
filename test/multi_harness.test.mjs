@@ -692,6 +692,60 @@ test('P6-BUG-006: unreachable dispatcher surfaces connectivity error instead of 
   assert.doesNotMatch(resp.error.message, /Model is required/);
 });
 
+test('R9-004: empty live model catalog during broker rollout falls back to cached catalog and never throws Model is required', { timeout: 10000 }, async t => {
+  let emptyModels = false;
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && parsed.pathname === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (emptyModels) {
+        res.end(JSON.stringify({ models: [] }));
+      } else {
+        res.end(JSON.stringify({
+          models: [{ id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', thinking_levels: ['low', 'high'], default_thinking_level: 'low' }],
+          default: { model: 'claude-haiku-5-5', thinking_level: 'low' },
+        }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/models/validate') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ valid: true, model: 'claude-haiku-5-5', thinking_level: 'low' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const { send, next } = await spawnClient(t, { harness: 'pi', dispatcherUrl: baseUrl });
+  send(1, 'session/new', {});
+  const first = await next();
+  assert.ok(first.result?.sessionId, `expected initial session/new to succeed, got ${JSON.stringify(first)}`);
+
+  emptyModels = true;
+  send(2, 'session/new', {});
+  let second;
+  for (;;) {
+    const msg = await next();
+    if (msg.id === 2) {
+      second = msg;
+      break;
+    }
+  }
+  assert.ok(second.result?.sessionId, `expected fallback to cached catalog when live /v1/models is empty, got ${JSON.stringify(second)}`);
+
+  const cold = await spawnClient(t, { harness: 'pi', dispatcherUrl: baseUrl });
+  cold.send(1, 'session/new', {});
+  const coldResp = await cold.next();
+  assert.ok(coldResp.error, `expected error when both live and cached catalogs are empty, got ${JSON.stringify(coldResp)}`);
+  assert.doesNotMatch(coldResp.error.message, /Model is required/);
+  assert.equal(coldResp.error.code, -32000);
+});
+
 test('SWARM4-011: non-image T3 file attachments (.py, .pdf, compressed .pdf, binary, oversized) inline safely and reject path escapes', { timeout: 10000 }, async t => {
   const disp = await startFakeDispatcher(t, { transport: 'http' });
   const t3Home = mkdtempSync(join(tmpdir(), 'ap-t3-home-'));
