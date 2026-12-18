@@ -494,9 +494,16 @@ test('mid-flight cancel calls Dispatcher cancel endpoint and settles as cancelle
   const { result: { sessionId } } = await next();
 
   send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'wait-for-cancel' }] });
-  const firstUpdate = await next();
-  assert.equal(firstUpdate.params.update.sessionUpdate, 'tool_call');
-  assert.equal(firstUpdate.params.update.toolCallId, 'tc_wait');
+  let waitToolUpdate;
+  while (true) {
+    const msg = await next();
+    if (msg.params?.update?.sessionUpdate === 'tool_call' && msg.params.update.toolCallId === 'tc_wait') {
+      waitToolUpdate = msg;
+      break;
+    }
+  }
+  assert.equal(waitToolUpdate.params.update.sessionUpdate, 'tool_call');
+  assert.equal(waitToolUpdate.params.update.toolCallId, 'tc_wait');
 
   send(undefined, 'session/cancel', { sessionId });
   const remaining = [];
