@@ -107,7 +107,123 @@ export function isAgentPlaneWorkspace(cwd: string): boolean {
   return (readAgentPlaneStub(cwd) !== null || isAgentPlaneSandboxPath(cwd)) && loadClientConfig() !== null;
 }
 
-export async function resolveAgentPlaneSession(cwd: string): Promise<ResolvedSession | null> {
+export class AgentPlaneSandboxUnavailableError extends Error {
+  readonly _tag = "AgentPlaneSandboxUnavailableError";
+  readonly code: "no_running_sandbox" | "sandbox_conflict";
+
+  constructor(message: string, code: "no_running_sandbox" | "sandbox_conflict") {
+    super(message);
+    this.name = "AgentPlaneSandboxUnavailableError";
+    this.code = code;
+  }
+}
+
+function isSandboxConflictMessage(msg: string): boolean {
+  return /\b(?:HTTP\s+409|status\s+409|409)\b|operation_conflict|sandbox\s+(?:is\s+)?(?:suspended|not\s+running|stopped|unavailable)|no\s+running\s+agent\s+plane\s+sandbox/i.test(
+    msg,
+  );
+}
+
+function isMissingForgeCredentialMessage(msg: string): boolean {
+  return /No GitHub credential on the server|GitHub is not authenticated|GitHub has no working credential/i.test(
+    msg,
+  );
+}
+
+export function isAgentPlaneSandboxUnavailableError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [err];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (current == null || seen.has(current)) continue;
+    seen.add(current);
+    if (current instanceof AgentPlaneSandboxUnavailableError) return true;
+    if (typeof current === "string") {
+      if (isSandboxConflictMessage(current)) return true;
+      continue;
+    }
+    if (typeof current === "object") {
+      const obj = current as Record<string, unknown>;
+      if (obj["_tag"] === "AgentPlaneSandboxUnavailableError") return true;
+      if (typeof obj["message"] === "string" && isSandboxConflictMessage(obj["message"])) {
+        return true;
+      }
+      if (typeof obj["detail"] === "string" && isSandboxConflictMessage(obj["detail"])) {
+        return true;
+      }
+      if ("cause" in obj && obj["cause"] !== undefined) queue.push(obj["cause"]);
+      if ("error" in obj && obj["error"] !== undefined) queue.push(obj["error"]);
+      if ("defect" in obj && obj["defect"] !== undefined) queue.push(obj["defect"]);
+    }
+  }
+  return false;
+}
+
+export function isMissingForgeCredentialError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [err];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (current == null || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === "string") {
+      if (isMissingForgeCredentialMessage(current)) return true;
+      continue;
+    }
+    if (typeof current === "object") {
+      const obj = current as Record<string, unknown>;
+      if (
+        obj["_tag"] === "PullRequestUnavailableError" &&
+        (obj["reason"] === "cli-missing" || obj["reason"] === "cli-unauthenticated")
+      ) {
+        return true;
+      }
+      if (
+        obj["_tag"] === "GitHubCliMissingError" ||
+        obj["_tag"] === "GitHubNotSignedInError" ||
+        obj["_tag"] === "GitHubApiAuthenticationError"
+      ) {
+        return true;
+      }
+      if (obj["reason"] === "missing-tool" || obj["reason"] === "unauthenticated") {
+        return true;
+      }
+      if (typeof obj["message"] === "string" && isMissingForgeCredentialMessage(obj["message"])) {
+        return true;
+      }
+      if (typeof obj["detail"] === "string" && isMissingForgeCredentialMessage(obj["detail"])) {
+        return true;
+      }
+      if (
+        typeof obj["requirement"] === "string" &&
+        isMissingForgeCredentialMessage(obj["requirement"])
+      ) {
+        return true;
+      }
+      if ("cause" in obj && obj["cause"] !== undefined) queue.push(obj["cause"]);
+      if ("error" in obj && obj["error"] !== undefined) queue.push(obj["error"]);
+      if ("defect" in obj && obj["defect"] !== undefined) queue.push(obj["defect"]);
+    }
+  }
+  return false;
+}
+
+function invalidateSessionCache(cwd: string, session?: ResolvedSession): void {
+  const cacheKey = NodePath.resolve(cwd);
+  sessionCache.delete(cacheKey);
+  if (session) {
+    mcpTokenCache.delete(`${session.sessionId}:${session.sandboxId}`);
+    if (lastResolvedSession?.sandboxId === session.sandboxId) {
+      lastResolvedSession = null;
+    }
+  }
+}
+
+export async function resolveAgentPlaneSession(
+  cwd: string,
+  options?: { readonly allowWake?: boolean },
+): Promise<ResolvedSession | null> {
+  const allowWake = options?.allowWake ?? true;
   const stub = readAgentPlaneStub(cwd);
   const cfg = loadClientConfig();
   if ((!stub && !isAgentPlaneSandboxPath(cwd)) || !cfg) return null;
@@ -126,13 +242,14 @@ export async function resolveAgentPlaneSession(cwd: string): Promise<ResolvedSes
     return lastResolvedSession;
   }
 
-  const existing = inFlightResolutions.get(cacheKey);
+  const flightKey = `${cacheKey}:${allowWake ? "wake" : "nowake"}`;
+  const existing = inFlightResolutions.get(flightKey);
   if (existing) return existing;
 
-  const promise = resolveAgentPlaneSessionUncached(cwd, cacheKey, stub, cfg).finally(() => {
-    inFlightResolutions.delete(cacheKey);
+  const promise = resolveAgentPlaneSessionUncached(cwd, cacheKey, stub, cfg, allowWake).finally(() => {
+    inFlightResolutions.delete(flightKey);
   });
-  inFlightResolutions.set(cacheKey, promise);
+  inFlightResolutions.set(flightKey, promise);
   return promise;
 }
 
@@ -141,6 +258,7 @@ async function resolveAgentPlaneSessionUncached(
   cacheKey: string,
   stub: AgentPlaneStubMeta | null,
   cfg: AgentPlaneClientConfig,
+  allowWake: boolean,
 ): Promise<ResolvedSession | null> {
 
   if (stub?.session_id && stub?.sandbox_id && /^[0-9a-f]{32}$/.test(stub.sandbox_id)) {
@@ -225,6 +343,9 @@ async function resolveAgentPlaneSessionUncached(
     sessionCache.set(cacheKey, newestRunning);
     lastResolvedSession = newestRunning;
     return newestRunning;
+  }
+  if (!allowWake) {
+    return null;
   }
   if (wakeInFlight) {
     const woken = await wakeInFlight;
@@ -380,13 +501,21 @@ async function callSandboxMcpTool(
   cwd: string,
   toolName: "exec" | "read_file" | "write_file",
   args: Record<string, unknown>,
+  options?: { readonly allowWake?: boolean; readonly retried?: boolean },
 ): Promise<Record<string, unknown>> {
+  const allowWake = options?.allowWake ?? true;
+  const retried = options?.retried ?? false;
   const cfg = loadClientConfig();
   if (!cfg) throw new Error("Agent Plane client config unavailable");
-  const session = await resolveAgentPlaneSession(cwd);
+  const session = await resolveAgentPlaneSession(cwd, { allowWake });
   if (!session) {
-    console.error(`[ap-sandbox] no session for cwd=${cwd} tool=${toolName}`);
-    throw new Error(`No running Agent Plane sandbox found for ${cwd}`);
+    if (allowWake) {
+      console.error(`[ap-sandbox] no session for cwd=${cwd} tool=${toolName}`);
+    }
+    throw new AgentPlaneSandboxUnavailableError(
+      `No running Agent Plane sandbox found for ${cwd}`,
+      "no_running_sandbox",
+    );
   }
   const token = await getOperatorMcpToken(cfg, session.sessionId, session.sandboxId);
 
@@ -407,6 +536,16 @@ async function callSandboxMcpTool(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
+    if (res.status === 409 || isSandboxConflictMessage(errText)) {
+      invalidateSessionCache(cwd, session);
+      if (allowWake && !retried) {
+        return callSandboxMcpTool(cwd, toolName, args, { allowWake: true, retried: true });
+      }
+      throw new AgentPlaneSandboxUnavailableError(
+        `MCP gateway /mcp/sandbox returned HTTP ${res.status}: ${errText.slice(0, 200)}`,
+        "sandbox_conflict",
+      );
+    }
     console.error(`[ap-sandbox] HTTP ${res.status} tool=${toolName} session=${session.sessionId} sandbox=${session.sandboxId} body=${errText.slice(0, 120)}`);
     throw new Error(`MCP gateway /mcp/sandbox returned HTTP ${res.status}: ${errText.slice(0, 200)}`);
   }
@@ -415,17 +554,44 @@ async function callSandboxMcpTool(
     result?: { isError?: boolean; structuredContent?: Record<string, unknown>; content?: Array<{ text?: string }> };
   };
   if (body.error) {
-    throw new Error(body.error.message ?? "MCP gateway JSON-RPC error");
+    const errMsg = body.error.message ?? "MCP gateway JSON-RPC error";
+    if (isSandboxConflictMessage(errMsg)) {
+      invalidateSessionCache(cwd, session);
+      if (allowWake && !retried) {
+        return callSandboxMcpTool(cwd, toolName, args, { allowWake: true, retried: true });
+      }
+      throw new AgentPlaneSandboxUnavailableError(errMsg, "sandbox_conflict");
+    }
+    throw new Error(errMsg);
   }
   const result = body.result ?? {};
   if (result.structuredContent && typeof result.structuredContent === "object") {
     if (result.isError) {
-      throw new Error(String(result.structuredContent["message"] ?? result.structuredContent["error"] ?? "Sandbox tool error"));
+      const errMsg = String(
+        result.structuredContent["message"] ?? result.structuredContent["error"] ?? "Sandbox tool error",
+      );
+      if (isSandboxConflictMessage(errMsg)) {
+        invalidateSessionCache(cwd, session);
+        if (allowWake && !retried) {
+          return callSandboxMcpTool(cwd, toolName, args, { allowWake: true, retried: true });
+        }
+        throw new AgentPlaneSandboxUnavailableError(errMsg, "sandbox_conflict");
+      }
+      throw new Error(errMsg);
     }
     return result.structuredContent;
   }
   const text = result.content?.[0]?.text ?? "{}";
-  if (result.isError) throw new Error(text);
+  if (result.isError) {
+    if (isSandboxConflictMessage(text)) {
+      invalidateSessionCache(cwd, session);
+      if (allowWake && !retried) {
+        return callSandboxMcpTool(cwd, toolName, args, { allowWake: true, retried: true });
+      }
+      throw new AgentPlaneSandboxUnavailableError(text, "sandbox_conflict");
+    }
+    throw new Error(text);
+  }
   return JSON.parse(text) as Record<string, unknown>;
 }
 
@@ -434,6 +600,7 @@ export async function runSandboxCommand(
   command: string,
   args: ReadonlyArray<string>,
   stdin?: string,
+  options?: { readonly allowWake?: boolean },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const normCwd = NodePath.resolve(cwd).replace(/\/+$/, "");
   const mappedArgs = args.map((arg) => {
@@ -447,7 +614,7 @@ export async function runSandboxCommand(
     stdin !== undefined
       ? `printf %s ${shellQuote(Buffer.from(stdin, "utf8").toString("base64"))} | base64 -d | ${fullCmd}`
       : fullCmd;
-  const result = await callSandboxMcpTool(cwd, "exec", { command: wrapped, timeout_seconds: 25 });
+  const result = await callSandboxMcpTool(cwd, "exec", { command: wrapped, timeout_seconds: 25 }, options);
   const rawStdout = String(result["stdout"] ?? "");
   const stdout = rawStdout.replaceAll("/workspace/repo", normCwd);
   return {
