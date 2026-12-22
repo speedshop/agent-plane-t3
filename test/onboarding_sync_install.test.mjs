@@ -3,7 +3,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -95,13 +95,13 @@ test('syncProjects and --sync-projects create zero-code workspace stubs from Dis
   assert.equal(seenAuth, 'Bearer op-secret-token');
   assert.equal(summary.syncedProjects.length, 2);
 
-  const pumaMeta = JSON.parse(readFileSync(join(t3Home, 'projects', 'puma--puma', '.agent-plane.json'), 'utf8'));
+  const pumaMeta = JSON.parse(readFileSync(join(t3Home, 'projects', 'puma', 'puma', '.agent-plane.json'), 'utf8'));
   assert.deepEqual(pumaMeta, { project: 'puma/puma', repository: 'puma/puma', template: 'puma' });
 
   const setupMeta = JSON.parse(readFileSync(join(t3Home, 'projects', 'agent-plane', '.agent-plane.json'), 'utf8'));
   assert.deepEqual(setupMeta, { project: 'agent-plane', template: 'setup' });
 
-  assert.equal(existsSync(join(t3Home, 'gh', 'puma', 'puma')), true);
+  assert.deepEqual(JSON.parse(readFileSync(join(t3Home, 'gh', 'puma', 'puma', '.agent-plane.json'), 'utf8')), { repository: 'puma/puma' });
 
   const direct = await syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home });
   assert.equal(direct.syncedGhSlugs.length, 1);
