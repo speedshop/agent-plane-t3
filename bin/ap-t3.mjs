@@ -309,6 +309,20 @@ const threadRegistryPath = resolveThreadRegistryPath(home, process.env);
 let initialized = false;
 let interactive = false;
 
+function rememberSession(sessionId, session) {
+  if (!session.created || !session.dispatcherSessionId) return;
+  if (!session.t3ThreadId && session.dispatcherSessionId === sessionId) return;
+  recordThreadSession(threadRegistryPath, session.t3ThreadId, {
+    acpSessionId: session.dispatcherSessionId === sessionId ? undefined : sessionId,
+    dispatcherSessionId: session.dispatcherSessionId,
+    harness: session.harness ?? harness,
+    harnessId: session.harnessId,
+    modelId: session.modelId,
+    thinkingLevel: session.thinkingLevel,
+    target: session.target ?? defaultTarget,
+  });
+}
+
 async function refreshCatalog(target = defaultTarget, targetHarness = harness, { allowEmpty = false } = {}) {
   const fallbackFor = () => (targetHarness === harness ? catalog : staticModelsFor(models, targetHarness));
   try {
@@ -655,7 +669,7 @@ async function invoke(method, params) {
   if (method === 'session/resume' || method === 'session/load') {
     const existing = sessions.get(sessionId);
     const incomingThreadId = extractT3ThreadId(params);
-    const registryEntry = !existing && incomingThreadId ? lookupThreadSession(threadRegistryPath, incomingThreadId) : null;
+    const registryEntry = !existing ? lookupThreadSession(threadRegistryPath, incomingThreadId, sessionId) : null;
     const preResolvedHarness = existing?.harness ?? registryEntry?.harness ?? harness;
     const useRegistry = Boolean(
       registryEntry?.dispatcherSessionId &&
@@ -689,7 +703,7 @@ async function invoke(method, params) {
         harnessId: remote?.harness_id ?? (useRegistry ? (registryEntry.harnessId ?? null) : null),
         sandboxId: remote?.sandbox_id ?? null,
         sandboxEndpointId: remote?.sandbox_endpoint_id ?? null,
-        t3ThreadId: incomingThreadId,
+        t3ThreadId: incomingThreadId ?? registryEntry?.t3ThreadId,
         modelId: hydratedModelId,
         thinkingLevel: (useRegistry && registryEntry.thinkingLevel) ? registryEntry.thinkingLevel : defaultEntry?.defaultThinkingLevel,
         target: {
@@ -705,30 +719,14 @@ async function invoke(method, params) {
         titleEmitted: true,
       };
       sessions.set(sessionId, resumedSession);
-      if (incomingThreadId) {
-        recordThreadSession(threadRegistryPath, incomingThreadId, {
-          dispatcherSessionId: resolvedDispatcherSessionId,
-          harness: sessionHarness,
-          harnessId: resumedSession.harnessId,
-          modelId: resumedSession.modelId,
-          thinkingLevel: resumedSession.thinkingLevel,
-          target: resumedSession.target,
-        });
-      }
+      rememberSession(sessionId, resumedSession);
     } else {
       if (!existing.t3McpProxy) {
         existing.t3McpProxy = T3McpProxy.fromAcpParams(params, process.env);
       }
       if (incomingThreadId && !existing.t3ThreadId) {
         existing.t3ThreadId = incomingThreadId;
-        if (existing.created !== false) {
-          recordThreadSession(threadRegistryPath, incomingThreadId, {
-            dispatcherSessionId: existing.dispatcherSessionId ?? sessionId,
-            harness: existing.harness ?? harness,
-            harnessId: existing.harnessId ?? null,
-            target: existing.target ?? target,
-          });
-        }
+        rememberSession(sessionId, existing);
       }
     }
     const resumed = sessions.get(sessionId);
@@ -754,7 +752,9 @@ async function invoke(method, params) {
   }
   if (method === 'session/fork') {
     const source = sessions.get(sessionId);
-    const sourceDispatcherSessionId = source?.dispatcherSessionId ?? sessionId;
+    const sourceDispatcherSessionId = source?.dispatcherSessionId
+      ?? lookupThreadSession(threadRegistryPath, null, sessionId)?.dispatcherSessionId
+      ?? sessionId;
     const target = source?.target ?? resolveTargetFromCwd(params.cwd, defaultTarget);
     const targetHarness = optionalNonEmptyString(params.harness) ?? source?.harness ?? harness;
     if (!Object.hasOwn(HARNESSES, targetHarness)) {
@@ -817,14 +817,7 @@ async function invoke(method, params) {
       t3McpProxy: T3McpProxy.fromAcpParams(params, process.env),
       titleEmitted: false,
     });
-    if (forkedThreadId) {
-      recordThreadSession(threadRegistryPath, forkedThreadId, {
-        dispatcherSessionId: forked.session_id,
-        harness: forkedHarness,
-        harnessId: forked.harness_id ?? null,
-        target: resolvedTarget,
-      });
-    }
+    rememberSession(forked.session_id, sessions.get(forked.session_id));
     return {
       ...buildSetup(sessionCatalog, requestedModel, requestedThinking),
       sessionId: forked.session_id,
@@ -854,16 +847,7 @@ async function invoke(method, params) {
       session.modelId = nextModel;
       session.thinkingLevel = nextThinking;
       session.explicitModel = true;
-      if (session.t3ThreadId && session.dispatcherSessionId) {
-        recordThreadSession(threadRegistryPath, session.t3ThreadId, {
-          dispatcherSessionId: session.dispatcherSessionId,
-          harness: session.harness ?? harness,
-          harnessId: session.harnessId ?? null,
-          modelId: session.modelId,
-          thinkingLevel: session.thinkingLevel,
-          target: session.target ?? defaultTarget,
-        });
-      }
+      rememberSession(sessionId, session);
       return {};
     }
     case 'session/set_config_option': {
@@ -883,16 +867,7 @@ async function invoke(method, params) {
         session.modelId = nextModel;
         session.thinkingLevel = nextThinking;
         session.explicitModel = true;
-        if (session.t3ThreadId && session.dispatcherSessionId) {
-          recordThreadSession(threadRegistryPath, session.t3ThreadId, {
-            dispatcherSessionId: session.dispatcherSessionId,
-            harness: session.harness ?? harness,
-            harnessId: session.harnessId ?? null,
-            modelId: session.modelId,
-            thinkingLevel: session.thinkingLevel,
-            target: session.target ?? defaultTarget,
-          });
-        }
+        rememberSession(sessionId, session);
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       if (params.configId === 'thinking_level') {
@@ -905,16 +880,7 @@ async function invoke(method, params) {
         session.modelId = effectiveModel;
         session.thinkingLevel = nextThinking;
         session.explicitThinking = true;
-        if (session.t3ThreadId && session.dispatcherSessionId) {
-          recordThreadSession(threadRegistryPath, session.t3ThreadId, {
-            dispatcherSessionId: session.dispatcherSessionId,
-            harness: session.harness ?? harness,
-            harnessId: session.harnessId ?? null,
-            modelId: session.modelId,
-            thinkingLevel: session.thinkingLevel,
-            target: session.target ?? defaultTarget,
-          });
-        }
+        rememberSession(sessionId, session);
         return { configOptions: buildSetup(sessionCatalog, session.modelId, session.thinkingLevel).configOptions };
       }
       throw new ProtocolError('Unsupported option');
@@ -965,14 +931,7 @@ async function invoke(method, params) {
       if (handedOff.sandbox_endpoint_id !== undefined) session.sandboxEndpointId = handedOff.sandbox_endpoint_id;
       session.titleEmitted = true;
 
-      if (session.t3ThreadId) {
-        recordThreadSession(threadRegistryPath, session.t3ThreadId, {
-          dispatcherSessionId: session.dispatcherSessionId,
-          harness: session.harness,
-          harnessId: session.harnessId,
-          target,
-        });
-      }
+      rememberSession(sessionId, session);
 
       return {
         ...buildSetup(nextCatalog, session.modelId, session.thinkingLevel),
@@ -1023,9 +982,7 @@ async function invoke(method, params) {
           policyRevision: target.policyRevision,
         });
       }
-      if (session.t3ThreadId) {
-        removeThreadSession(threadRegistryPath, session.t3ThreadId, session.dispatcherSessionId ?? sessionId);
-      }
+      removeThreadSession(threadRegistryPath, session.t3ThreadId, session.dispatcherSessionId ?? sessionId, sessionId);
       sessions.delete(sessionId);
       return {};
     case 'session/prompt': {
@@ -1182,16 +1139,7 @@ async function invoke(method, params) {
               session.harnessId = created.harness_id;
             }
 
-            if (session.t3ThreadId) {
-              recordThreadSession(threadRegistryPath, session.t3ThreadId, {
-                dispatcherSessionId: effectiveSessionId,
-                harness: session.harness ?? sessionHarness,
-                harnessId: session.harnessId ?? null,
-                modelId: session.modelId,
-                thinkingLevel: session.thinkingLevel,
-                target,
-              });
-            }
+            rememberSession(sessionId, session);
             } catch (err) {
               lifecycleActivity.finish(false);
               throw err;
