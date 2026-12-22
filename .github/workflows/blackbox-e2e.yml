@@ -151,16 +151,14 @@ jobs:
         working-directory: agent-plane
         run: |
           mkdir -p "$HOME/.cache/ap-kvm/harnesses"
-          for h in pi claude; do
-            docker build -t "ap-kvm-harness-${h}:ci" "harnesses/${h}"
+          for h in pi claude codex; do
+            if [ -d harnesses/shared ] && grep -q 'shared/' "harnesses/${h}/Dockerfile"; then
+              docker build -t "ap-kvm-harness-${h}:ci" -f "harnesses/${h}/Dockerfile" harnesses
+            else
+              docker build -t "ap-kvm-harness-${h}:ci" "harnesses/${h}"
+            fi
             docker save "ap-kvm-harness-${h}:ci" -o "$HOME/.cache/ap-kvm/harnesses/${h}.tar"
           done
-          if [ -d harnesses/shared ]; then
-            docker build -t "ap-kvm-harness-codex:ci" -f harnesses/codex/Dockerfile harnesses
-          else
-            docker build -t "ap-kvm-harness-codex:ci" harnesses/codex
-          fi
-          docker save "ap-kvm-harness-codex:ci" -o "$HOME/.cache/ap-kvm/harnesses/codex.tar"
 
       - name: Build black-box Compose images
         uses: docker/bake-action@v6
