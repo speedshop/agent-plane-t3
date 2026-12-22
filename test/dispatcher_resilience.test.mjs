@@ -573,3 +573,266 @@ test('promptDispatcher exits promptly when state_change reports session ended mi
     clearTimeout(watchdog);
   }
 });
+
+test('promptDispatcher keeps inactivity watchdog alive during long-running tool call with empty snapshot polls while backend invocation is running (#52)', { timeout: 10000 }, async t => {
+  const startedAt = Date.now();
+  let polls = 0;
+  let livenessChecks = 0;
+  let cancelCount = 0;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess9/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_9' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess9/invocations') {
+      livenessChecks += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: 'sess9',
+        invocations: [{ invocation_id: 'inv_9', status: 'running' }],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess9/invocations/inv_9/cancel') {
+      cancelCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess9/events') {
+      polls += 1;
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      let body = '';
+      if (after < 1) {
+        body = `id: 1\nevent: tool_call\ndata: ${JSON.stringify({ sequence: 1, type: 'tool_call', tool_call_id: 'tc_long', tool_name: 'bash', input: { command: 'bundle exec rake test' } })}\n\n`;
+      } else if (Date.now() - startedAt >= 550) {
+        body = [
+          `id: 2\nevent: tool_result\ndata: ${JSON.stringify({ sequence: 2, type: 'tool_result', tool_call_id: 'tc_long', output: 'all tests passed' })}\n\n`,
+          `id: 3\nevent: text_delta\ndata: ${JSON.stringify({ sequence: 3, type: 'text_delta', delta: 'Tests finished green.' })}\n\n`,
+          `id: 4\nevent: invocation_complete\ndata: ${JSON.stringify({ sequence: 4, type: 'invocation_complete', stop_reason: 'end_turn' })}\n\n`,
+        ].join('');
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Accel-Buffering': 'no',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess9/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const updates = [];
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+
+  const result = await promptDispatcher(
+    { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 180 },
+    'sess9',
+    { message: 'run full test suite', model: 'claude-sonnet-4-6' },
+    update => updates.push(update),
+    cancel.signal,
+    disconnect.signal,
+  );
+
+  assert.deepEqual(result, { stopReason: 'end_turn' });
+  assert.equal(cancelCount, 0, 'must not cancel a live running tool call');
+  assert.ok(livenessChecks >= 2, `expected repeated backend liveness checks across idle windows, got ${livenessChecks}`);
+  assert.ok(polls >= 4, `expected multiple empty snapshot polls while tool ran, got ${polls}`);
+  const toolUpdate = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_long');
+  assert.equal(toolUpdate?.status, 'completed');
+  const text = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
+  assert.equal(text, 'Tests finished green.');
+});
+
+test('promptDispatcher still times out when an open tool call has a dead backend invocation (#52)', { timeout: 10000 }, async t => {
+  let livenessChecks = 0;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess10/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_10' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess10/invocations') {
+      livenessChecks += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: 'sess10',
+        invocations: [{ invocation_id: 'inv_10', status: 'failed' }],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess10/invocations/inv_10/cancel') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess10/events') {
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      const body = after < 1
+        ? `id: 1\nevent: tool_call\ndata: ${JSON.stringify({ sequence: 1, type: 'tool_call', tool_call_id: 'tc_dead', tool_name: 'bash', input: { command: 'sleep 999' } })}\n\n`
+        : '';
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Accel-Buffering': 'no',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+
+  await assert.rejects(
+    promptDispatcher(
+      { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 180 },
+      'sess10',
+      { message: 'dead tool', model: 'claude-sonnet-4-6' },
+      () => {},
+      cancel.signal,
+      disconnect.signal,
+    ),
+    err => err instanceof ProtocolError && /timed out/i.test(err.message),
+  );
+  assert.ok(livenessChecks >= 1, 'expected liveness check before timing out');
+});
+
+test('promptDispatcher keeps inactivity watchdog alive while backend invocation awaits approval (#52)', { timeout: 10000 }, async t => {
+  const startedAt = Date.now();
+  let cancelCount = 0;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess11/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_11' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess11/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: 'sess11',
+        invocations: [{ invocation_id: 'inv_11', status: 'needs_approval' }],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess11/invocations/inv_11/cancel') {
+      cancelCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess11/events') {
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      let body = '';
+      if (after < 1) {
+        body = `id: 1\nevent: state_change\ndata: ${JSON.stringify({ sequence: 1, type: 'state_change', state: 'needs_approval', approval_url: 'https://approve.test/req/1' })}\n\n`;
+      } else if (Date.now() - startedAt >= 420) {
+        body = `id: 2\nevent: invocation_complete\ndata: ${JSON.stringify({ sequence: 2, type: 'invocation_complete', stop_reason: 'end_turn' })}\n\n`;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Accel-Buffering': 'no',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess11/usage') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+  const result = await promptDispatcher(
+    { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 180 },
+    'sess11',
+    { message: 'needs passkey', model: 'claude-sonnet-4-6' },
+    () => {},
+    cancel.signal,
+    disconnect.signal,
+  );
+
+  assert.deepEqual(result, { stopReason: 'end_turn' });
+  assert.equal(cancelCount, 0);
+});
+
+test('promptDispatcher still cancels a genuinely silent stream with no open tool call even if backend status is running (#52)', { timeout: 10000 }, async t => {
+  let cancelCount = 0;
+
+  const { url } = await startServer(t, (req, res) => {
+    const parsed = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess12/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ invocation_id: 'inv_12' }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess12/invocations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: 'sess12',
+        invocations: [{ invocation_id: 'inv_12', status: 'running' }],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && parsed.pathname === '/v1/sessions/sess12/invocations/inv_12/cancel') {
+      cancelCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cancelled: true }));
+      return;
+    }
+    if (req.method === 'GET' && parsed.pathname === '/v1/sessions/sess12/events') {
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      const body = after < 1
+        ? `id: 1\nevent: state_change\ndata: ${JSON.stringify({ sequence: 1, type: 'state_change', state: 'running' })}\n\n`
+        : '';
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'X-Accel-Buffering': 'no',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const cancel = new AbortController();
+  const disconnect = new AbortController();
+
+  await assert.rejects(
+    promptDispatcher(
+      { dispatcherUrl: url, retryWindowMs: 2_000, streamIdleTimeoutMs: 180 },
+      'sess12',
+      { message: 'hung harness', model: 'claude-sonnet-4-6' },
+      () => {},
+      cancel.signal,
+      disconnect.signal,
+    ),
+    err => err instanceof ProtocolError && /timed out/i.test(err.message),
+  );
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(cancelCount, 1);
+});
