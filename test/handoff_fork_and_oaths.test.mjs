@@ -14,6 +14,7 @@ import {
   parseContextHandoffPrompt,
   recordThreadSession,
   removeThreadSession,
+  resolveThreadRegistryPath,
 } from '../lib/thread_registry.mjs';
 
 const local = name => fileURLToPath(new URL('../' + name, import.meta.url));
@@ -347,7 +348,10 @@ describe('thread_registry helpers', () => {
   test('persists, looks up, and conditionally removes thread session entries', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ap-t3-reg-'));
     try {
-      const regPath = join(dir, 't3-threads.json');
+      const env = { T3CODE_HOME: dir };
+      const regPath = resolveThreadRegistryPath('/secrets/ap-client', env);
+      assert.ok(regPath.startsWith(dir + '/'));
+      assert.notEqual(regPath, resolveThreadRegistryPath('/other-client', env));
       recordThreadSession(regPath, 'thread-1', { dispatcherSessionId: SOURCE_SESSION_ID, harness: 'pi' });
       assert.equal(lookupThreadSession(regPath, 'thread-1')?.dispatcherSessionId, SOURCE_SESSION_ID);
       removeThreadSession(regPath, 'thread-1', FORKED_SESSION_ID);
