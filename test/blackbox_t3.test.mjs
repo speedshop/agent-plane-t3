@@ -488,6 +488,15 @@ if (!target.configured && !E2E_REQUIRED) {
           const turn1Text = joinedAgentText(acp);
           assert.ok(turn1Text.includes('pi-turn-1-stale-marker'), `expected turn 1 text delta, got ${JSON.stringify(turn1Text)}`);
 
+          acp.clearUpdates();
+          const loadRes = await acp.request('session/load', { sessionId });
+          assert.equal(loadRes.error, undefined);
+          assert.ok(joinedAgentText(acp).includes('pi-turn-1-stale-marker'));
+          await acp.request('session/list');
+          const loadCommands = acp.getUpdates().find(update => update.update.sessionUpdate === 'available_commands_update');
+          assert.equal(loadCommands?.sessionId, sessionId);
+          assert.ok(loadCommands.update.availableCommands.some(command => command.name === 'preview'));
+
           const resumeRes = await acp.request('session/resume', { sessionId });
           assert.equal(resumeRes.error, undefined, `session/resume failed: ${JSON.stringify(resumeRes.error)}`);
           assert.ok(resumeRes.result.models.availableModels.length > 0);
