@@ -65,6 +65,7 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
   const requests = [];
   const activeStreams = new Map();
   const sessionHarnesses = new Map();
+  const clientToolCompletions = new Map();
   let sessionCounter = 0;
   let invocationCounter = 0;
   let attachmentCounter = 0;
@@ -155,6 +156,18 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
       activeStreams.set(invocationId, { prompt: body.prompt, harness: sessionHarness, model: body.model, attachments: attachmentIds, res: null });
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ invocation_id: invocationId }));
+      return;
+    }
+
+    if (req.method === 'POST' && /^\/v1\/sessions\/[0-9a-f]{32}\/client_tools\/([^/]+)$/.test(parsed.pathname)) {
+      const callId = decodeURIComponent(parsed.pathname.split('/').pop());
+      const resolveWaiter = clientToolCompletions.get(callId);
+      if (resolveWaiter) {
+        clientToolCompletions.delete(callId);
+        resolveWaiter();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -259,6 +272,78 @@ async function startFakeDispatcher(t, { transport = 'unix', expectedToken = 'sec
         writeEvent({ type: 'tool_result', tool_call_id: 'tc_html_ok', output: 'rendered' });
         writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
         res.end();
+        return;
+      }
+
+      if (state.prompt === 'agy-html-render') {
+        const htmlRenderPayload = {
+          htmlRender: {
+            attachmentId: '66f102dc-9394-4282-8f56-1458476b1ca3-att-html',
+            title: 'GTD Mind Sweep Triggers',
+            height: 440,
+            heights: [[320, 415], [728, 367]],
+          },
+          message: 'Shown to the reader above your reply.',
+        };
+        writeEvent({
+          type: 'tool_call',
+          call_id: 'agy-step-14',
+          tool: 'html_render',
+          args: {
+            title: 'GTD Mind Sweep Triggers',
+            height: 440,
+            html: '<!DOCTYPE html><div>truncated by harness…',
+          },
+        });
+        writeEvent({
+          type: 'tool_result',
+          call_id: 'agy-step-14',
+          tool: 'html_render',
+          is_error: false,
+          output: JSON.stringify(htmlRenderPayload),
+        });
+        writeEvent({ type: 'text_delta', text: 'Done.' });
+        writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+        res.end();
+        return;
+      }
+
+      if (state.prompt === 'agy-html-render-truncated-output') {
+        const callId = 'client-call-1';
+        const completed = new Promise(resolve => clientToolCompletions.set(callId, resolve));
+        writeEvent({
+          type: 'client_tool_request',
+          call_id: callId,
+          method: 'tools/call',
+          tool: 'html_render',
+          arguments: {
+            title: 'Long Render',
+            height: 440,
+            html: '<div><h1>Full HTML</h1></div>',
+          },
+        });
+        writeEvent({
+          type: 'tool_call',
+          call_id: 'agy-step-15',
+          tool: 'html_render',
+          args: {
+            title: 'Long Render',
+            height: 440,
+            html: '<div><h1>Full…',
+          },
+        });
+        completed.then(() => {
+          writeEvent({
+            type: 'tool_result',
+            call_id: 'agy-step-15',
+            tool: 'html_render',
+            is_error: false,
+            output: '{"htmlRender":{"attachmentId":"66f102dc-trunc…',
+          });
+          writeEvent({ type: 'text_delta', text: 'Done.' });
+          writeEvent({ type: 'invocation_end', stop_reason: 'end_turn' });
+          res.end();
+        });
         return;
       }
 
@@ -637,6 +722,88 @@ test('html_preview and html_render enforce inline-only HTML and reject external/
   }
   const okHtml = goodUpdates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'tc_html_ok');
   assert.equal(okHtml.status, 'completed');
+});
+
+test('tool_call_update emits rawOutput so T3 extracts htmlRender even when agy truncates args or output', { timeout: 10000 }, async t => {
+  const disp = await startFakeDispatcher(t, { transport: 'unix' });
+  const mcpServer = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      let result = {};
+      if (body.method === 'initialize') {
+        result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 't3-code', version: '0.1.0' } };
+      } else if (body.method === 'tools/call') {
+        result = {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              htmlRender: {
+                attachmentId: '66f102dc-untruncated-from-mcp',
+                title: 'Long Render',
+                height: 440,
+                heights: [[320, 415], [728, 367]],
+              },
+              message: 'Shown to the reader above your reply.',
+            }),
+          }],
+        };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? 1, result }));
+    });
+  });
+  await new Promise(resolve => mcpServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => mcpServer.close());
+  const mcpPort = mcpServer.address().port;
+
+  const { send, next } = await spawnClient(t, { harness: 'agy', dispatcherUrl: disp.dispatcherUrl });
+  send(1, 'session/new', {
+    mcpServers: [{
+      type: 'http',
+      name: 't3-code',
+      url: `http://127.0.0.1:${mcpPort}/mcp`,
+      headers: [{ name: 'Authorization', value: 'Bearer test-token' }],
+    }],
+  });
+  const { result: { sessionId } } = await next();
+
+  send(2, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'agy-html-render' }] });
+  const updates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 2) break;
+    updates.push(msg.params.update);
+  }
+  const renderUpdate = updates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'agy-step-14');
+  assert.ok(renderUpdate, 'expected tool_call_update for agy-step-14');
+  assert.equal(renderUpdate.status, 'completed');
+  assert.deepEqual(renderUpdate.rawOutput?.htmlRender, {
+    attachmentId: '66f102dc-9394-4282-8f56-1458476b1ca3-att-html',
+    title: 'GTD Mind Sweep Triggers',
+    height: 440,
+    heights: [[320, 415], [728, 367]],
+  });
+
+  send(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'agy-html-render-truncated-output' }] });
+  const truncUpdates = [];
+  while (true) {
+    const msg = await next();
+    if (msg.id === 3) break;
+    truncUpdates.push(msg.params.update);
+  }
+  const truncRenderUpdate = truncUpdates.find(u => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'agy-step-15');
+  assert.ok(truncRenderUpdate, 'expected tool_call_update for agy-step-15');
+  assert.equal(truncRenderUpdate.status, 'completed');
+  const rawContentText = truncRenderUpdate.rawOutput?.content?.[0]?.text;
+  const parsedRaw = typeof rawContentText === 'string' ? JSON.parse(rawContentText) : truncRenderUpdate.rawOutput;
+  assert.deepEqual(parsedRaw?.htmlRender, {
+    attachmentId: '66f102dc-untruncated-from-mcp',
+    title: 'Long Render',
+    height: 440,
+    heights: [[320, 415], [728, 367]],
+  });
 });
 
 test('prompt sanitization strips T3 host-tool instructions uniformly on non-Pi harnesses', { timeout: 10000 }, async t => {
