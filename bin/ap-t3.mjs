@@ -12,7 +12,7 @@ import {
   discoverModels,
   forkSession,
   getSession,
-  getTranscript,
+  transcriptMessages,
   handoffSession,
   listSessions,
   promptDispatcher,
@@ -731,21 +731,14 @@ async function invoke(method, params) {
     }
     const resumed = sessions.get(sessionId);
     if (method === 'session/load') {
-      const entries = await getTranscript(dispatcherConfig, resumed.dispatcherSessionId ?? sessionId).catch(() => []);
-      for (const entry of entries) {
-        const text = typeof entry.content === 'string' ? entry.content : (typeof entry.text === 'string' ? entry.text : '');
-        if (!text) continue;
-        if (entry.role === 'user') {
-          send('session/update', {
-            sessionId,
-            update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } },
-          });
-        } else if (entry.role === 'assistant') {
-          send('session/update', {
-            sessionId,
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
-          });
-        }
+      const id = resumed.dispatcherSessionId ?? sessionId;
+      for await (const { role, content } of transcriptMessages(dispatcherConfig, id, { signal: disconnect.signal })) {
+        if (typeof content !== 'string' || !content || (role !== 'user' && role !== 'assistant')) continue;
+        const sessionUpdate = role === 'user' ? 'user_message_chunk' : 'agent_message_chunk';
+        send({
+          method: 'session/update',
+          params: { sessionId, update: { sessionUpdate, content: { type: 'text', text: content } } },
+        });
       }
     }
     return buildSetup(sessionCatalog, resumed.modelId, resumed.thinkingLevel);
