@@ -568,6 +568,10 @@ function extractPromptAndAttachments(blocks) {
   return { message, attachments };
 }
 
+function restoresSession(method) {
+  return method === 'session/resume' || method === 'session/load';
+}
+
 async function invoke(method, params) {
   if (method === 'initialize') {
     if (initialized || !Number.isSafeInteger(params.protocolVersion) || params.protocolVersion < 1) {
@@ -666,7 +670,7 @@ async function invoke(method, params) {
   }
   const { sessionId } = params;
   validateId(sessionId);
-  if (method === 'session/resume' || method === 'session/load') {
+  if (restoresSession(method)) {
     const existing = sessions.get(sessionId);
     const incomingThreadId = extractT3ThreadId(params);
     const registryEntry = !existing ? lookupThreadSession(threadRegistryPath, incomingThreadId, sessionId) : null;
@@ -1221,8 +1225,8 @@ async function dispatch(request) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new ProtocolError('Invalid parameters');
     const result = await invoke(method, params);
     if (validId) send({ id, result });
-    if (method === 'session/new' || method === 'session/resume' || method === 'session/fork') {
-      const advertisedSessionId = method === 'session/resume' ? params?.sessionId : result?.sessionId;
+    if (method === 'session/new' || method === 'session/fork' || restoresSession(method)) {
+      const advertisedSessionId = restoresSession(method) ? params.sessionId : result.sessionId;
       if (typeof advertisedSessionId === 'string' && advertisedSessionId.length > 0) {
         const sessionSkills = sessions.get(advertisedSessionId)?.skills ?? catalog.skills ?? [];
         const availableCommands = [
