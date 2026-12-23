@@ -1,3 +1,49 @@
+diff --git a/apps/server/src/background/KeepAwake.ts b/apps/server/src/background/KeepAwake.ts
+index ae38c9ad..03891b23 100644
+--- a/apps/server/src/background/KeepAwake.ts
++++ b/apps/server/src/background/KeepAwake.ts
+@@ -283,8 +283,19 @@ export const layer = Layer.effectDiscard(
+         Effect.map((release) => release.toLowerCase().includes("microsoft")),
+         Effect.orElseSucceed(() => false),
+       ));
+-    const command = inhibitorCommand(platform, process.pid, isWsl, yield* HostProcess.Environment);
++    const env = yield* HostProcess.Environment;
++    const command = inhibitorCommand(platform, process.pid, isWsl, env);
+     if (command === undefined) return;
++    if (platform === "linux" && !isWsl && command.command === "systemd-inhibit") {
++      const pathEntries = (env["PATH"] ?? "").split(":").filter((dir) => dir.length > 0);
++      const hasInhibitor = yield* Effect.forEach(pathEntries, (dir) =>
++        fileSystem.exists(`${dir}/${command.command}`).pipe(Effect.orElseSucceed(() => false)),
++      ).pipe(Effect.map((hits) => hits.some(Boolean)));
++      if (!hasInhibitor) {
++        yield* Effect.logInfo("keep-awake disabled: systemd-inhibit not found on PATH");
++        return;
++      }
++    }
+     const settings = yield* Settings.ServerSettingsService;
+     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+     const active = yield* activeWork(hasActiveWork);
+@@ -345,7 +356,20 @@ export const layer = Layer.effectDiscard(
+       }
+       return yield* holdSubprocess;
+     });
++    const isMissingExecutable = (error: unknown): boolean => {
++      if (error && typeof error === "object") {
++        const obj = error as Record<string, unknown>;
++        if (obj["reason"] === "NotFound") return true;
++        if (typeof obj["message"] === "string" && /\bENOENT\b/.test(obj["message"])) return true;
++      }
++      return /\bENOENT\b/.test(String(error));
++    };
+     const hold = holdOnce.pipe(
++      Effect.catchIf(isMissingExecutable, () =>
++        Effect.logInfo("keep-awake disabled: sleep inhibitor executable unavailable", {
++          command: command.command,
++        }),
++      ),
+       retryWithBackoff("keep-awake sleep inhibitor stopped"),
+       Effect.ignore,
+     );
 diff --git a/apps/server/src/environment/RemoteOpenTargets.ts b/apps/server/src/environment/RemoteOpenTargets.ts
 index 98c9391e..f002d620 100644
 --- a/apps/server/src/environment/RemoteOpenTargets.ts
@@ -22,6 +68,86 @@ index 98c9391e..f002d620 100644
        return cachedTargets.settled;
      }),
    });
+diff --git a/apps/server/src/orchestration-v2/RunFinalizationService.ts b/apps/server/src/orchestration-v2/RunFinalizationService.ts
+index 3895b546..eb524221 100644
+--- a/apps/server/src/orchestration-v2/RunFinalizationService.ts
++++ b/apps/server/src/orchestration-v2/RunFinalizationService.ts
+@@ -12,6 +12,7 @@ import * as ProjectService from "../project/ProjectService.ts";
+ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+ import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+ import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
++import { isAgentPlaneSandboxUnavailableError } from "../agentPlaneSandbox.ts";
+ import * as CheckpointCapture from "./CheckpointCaptureService.ts";
+ import * as ProjectionStore from "./ProjectionStore.ts";
+ 
+@@ -94,10 +95,14 @@ const make = Effect.gen(function* () {
+       yield* observer.refresh({ cwd, threadId: input.threadId, runId: input.runId }).pipe(
+         Effect.catchTags({
+           RunFinalizationRefreshError: (cause) =>
+-            Effect.logWarning("Failed to refresh workspace after checkpoint capture", {
+-              ...input,
+-              cause,
+-            }),
++            isAgentPlaneSandboxUnavailableError(cause)
++              ? Effect.logDebug("Skipped workspace refresh after checkpoint capture: sandbox unavailable", {
++                  ...input,
++                })
++              : Effect.logWarning("Failed to refresh workspace after checkpoint capture", {
++                  ...input,
++                  cause,
++                }),
+         }),
+         FiberSet.run(refreshes),
+       );
+@@ -170,11 +175,16 @@ export const layerObserver = Layer.effect(
+           (cwd) =>
+             vcsStatus.refreshLocalStatus(cwd).pipe(
+               Effect.catch((error) =>
+-                Effect.logWarning("failed to refresh repository status after run completion", {
+-                  threadId,
+-                  cwd,
+-                  detail: error.message,
+-                }),
++                isAgentPlaneSandboxUnavailableError(error)
++                  ? Effect.logDebug("skipped repository status refresh: sandbox unavailable", {
++                      threadId,
++                      cwd,
++                    })
++                  : Effect.logWarning("failed to refresh repository status after run completion", {
++                      threadId,
++                      cwd,
++                      detail: error.message,
++                    }),
+               ),
+             ),
+           { concurrency: REPOSITORY_REFRESH_CONCURRENCY, discard: true },
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index e3da77e5..afb4cddd 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -33,6 +33,10 @@ import type * as Scope from "effect/Scope";
+ import * as Stream from "effect/Stream";
+ 
+ import * as GitManager from "../git/GitManager.ts";
++import {
++  isAgentPlaneSandboxUnavailableError,
++  isMissingForgeCredentialError,
++} from "../agentPlaneSandbox.ts";
+ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+@@ -759,7 +763,10 @@ export const make = Effect.gen(function* () {
+           // A thread of a project whose folder is not a repository has no branch pull request.
+           const pullRequest = yield* pullRequestFor(group).pipe(
+             Effect.catchIf(
+-              (error) => error._tag === "GitCommandError" && error.reason === "not_a_repository",
++              (error) =>
++                (error._tag === "GitCommandError" && error.reason === "not_a_repository") ||
++                isAgentPlaneSandboxUnavailableError(error) ||
++                isMissingForgeCredentialError(error),
+               () => Effect.void,
+             ),
+           );
 diff --git a/apps/server/src/terminal/NodePtyAdapter.ts b/apps/server/src/terminal/NodePtyAdapter.ts
 index 63d4350d..f7bdfb68 100644
 --- a/apps/server/src/terminal/NodePtyAdapter.ts
@@ -53,21 +179,26 @@ index 63d4350d..f7bdfb68 100644
              cols: input.cols,
              rows: input.rows,
 diff --git a/apps/server/src/vcs/GitVcsDriverCore.ts b/apps/server/src/vcs/GitVcsDriverCore.ts
-index 9ff9939d..1c111e13 100644
+index 9ff9939d..eb717cce 100644
 --- a/apps/server/src/vcs/GitVcsDriverCore.ts
 +++ b/apps/server/src/vcs/GitVcsDriverCore.ts
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,10 @@
  // oxlint-disable effecttsgo/node-builtin-import -- index swaps hold Git's lock and review copies need ctime, unavailable in Effect FileSystem
  import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
-+import { isAgentPlaneWorkspace, runSandboxCommand } from "../agentPlaneSandbox.ts";
++import {
++  isAgentPlaneSandboxUnavailableError,
++  isAgentPlaneWorkspace,
++  runSandboxCommand,
++} from "../agentPlaneSandbox.ts";
  import * as NodeBuffer from "node:buffer";
  import * as NodeFS from "node:fs";
  
-@@ -1708,6 +1709,41 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
+@@ -1708,6 +1713,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
        const appendTruncationMarker = input.appendTruncationMarker ?? false;
  
        const runGitCommand = Effect.fn("runGitCommand")(function* () {
 +        if (isAgentPlaneWorkspace(commandInput.cwd)) {
++          const isBackground = yield* GitVcsDriver.BackgroundGitWork;
 +          const stdinStr =
 +            typeof input.stdin === "string"
 +              ? input.stdin
@@ -75,7 +206,10 @@ index 9ff9939d..1c111e13 100644
 +                ? Buffer.from(input.stdin).toString("utf8")
 +                : undefined;
 +          const remote = yield* Effect.tryPromise({
-+            try: () => runSandboxCommand(commandInput.cwd, "git", commandInput.args, stdinStr),
++            try: () =>
++              runSandboxCommand(commandInput.cwd, "git", commandInput.args, stdinStr, {
++                allowWake: !isBackground,
++              }),
 +            catch: (cause) =>
 +              new GitCommandError({
 +                ...gitCommandContext(commandInput),
@@ -105,6 +239,83 @@ index 9ff9939d..1c111e13 100644
          // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
          const prePush =
            input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
+@@ -3281,41 +3325,42 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function*
+   );
+ 
+   // Returns the upstream remote name it read, or undefined when it did not read one.
+-  const refreshStatusUpstreamIfStale = Effect.fn("refreshStatusUpstreamIfStale")(function* (
+-    cwd: string,
+-    knownHeadRef?: string,
+-  ) {
+-    if (Duration.isZero(yield* automaticFetchInterval)) return undefined;
+-    const headRef =
+-      knownHeadRef ??
+-      (yield* runGitStdout(
+-        "GitVcsDriver.refreshStatusUpstreamIfStale.headRef",
++  const refreshStatusUpstreamIfStale = Effect.fn("refreshStatusUpstreamIfStale")(
++    function* (cwd: string, knownHeadRef?: string) {
++      if (Duration.isZero(yield* automaticFetchInterval)) return undefined;
++      const headRef =
++        knownHeadRef ??
++        (yield* runGitStdout(
++          "GitVcsDriver.refreshStatusUpstreamIfStale.headRef",
++          cwd,
++          ["symbolic-ref", "--quiet", "HEAD"],
++          true,
++        ).pipe(Effect.map(trimAsciiWhitespace)));
++      if (headRef.length === 0) return undefined;
++      const upstreamRemote = yield* executeGit(
++        "GitVcsDriver.refreshStatusUpstreamIfStale.upstreamRemote",
+         cwd,
+-        ["symbolic-ref", "--quiet", "HEAD"],
+-        true,
+-      ).pipe(Effect.map(trimAsciiWhitespace)));
+-    if (headRef.length === 0) return undefined;
+-    const upstreamRemote = yield* executeGit(
+-      "GitVcsDriver.refreshStatusUpstreamIfStale.upstreamRemote",
+-      cwd,
+-      ["for-each-ref", "--format=%(upstream:remotename)", headRef],
+-      { allowNonZeroExit: true },
+-    );
+-    if (upstreamRemote.exitCode !== 0) return undefined;
+-    const remoteName = trimAsciiWhitespace(upstreamRemote.stdout);
+-    // Empty means no upstream; `.` means the upstream is a local branch.
+-    if (remoteName.length === 0 || remoteName === ".") return remoteName;
+-    const gitCommonDir = yield* resolveGitCommonDir(cwd);
+-    yield* Cache.get(
+-      statusRemoteRefreshCache,
+-      new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName }),
+-    ).pipe(Effect.ignore);
+-    if (!(yield* GitVcsDriver.AwaitStatusFetch)) return;
+-    // The cache returns after five seconds while the fetch keeps running.
+-    const pending = statusFetches.get(`${gitCommonDir}\0${remoteName}`);
+-    if (pending) yield* Fiber.await(pending.fiber);
+-    return remoteName;
+-  });
++        ["for-each-ref", "--format=%(upstream:remotename)", headRef],
++        { allowNonZeroExit: true },
++      );
++      if (upstreamRemote.exitCode !== 0) return undefined;
++      const remoteName = trimAsciiWhitespace(upstreamRemote.stdout);
++      // Empty means no upstream; `.` means the upstream is a local branch.
++      if (remoteName.length === 0 || remoteName === ".") return remoteName;
++      const gitCommonDir = yield* resolveGitCommonDir(cwd);
++      yield* Cache.get(
++        statusRemoteRefreshCache,
++        new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName }),
++      ).pipe(Effect.ignore);
++      if (!(yield* GitVcsDriver.AwaitStatusFetch)) return;
++      // The cache returns after five seconds while the fetch keeps running.
++      const pending = statusFetches.get(`${gitCommonDir}\0${remoteName}`);
++      if (pending) yield* Fiber.await(pending.fiber);
++      return remoteName;
++    },
++    (effect) =>
++      effect.pipe(Effect.catchIf(isAgentPlaneSandboxUnavailableError, () => Effect.succeed(undefined))),
++  );
+ 
+   const resolveDefaultBranchName = (
+     cwd: string,
 diff --git a/apps/server/src/vcs/VcsDriverRegistry.ts b/apps/server/src/vcs/VcsDriverRegistry.ts
 index 6d2fb267..8ea6f53a 100644
 --- a/apps/server/src/vcs/VcsDriverRegistry.ts
@@ -149,7 +360,7 @@ index 6d2fb267..8ea6f53a 100644
    const detectionCache = yield* Cache.makeWith<
      string,
 diff --git a/apps/server/src/vcs/VcsProcess.ts b/apps/server/src/vcs/VcsProcess.ts
-index a87e0694..5c94928f 100644
+index a87e0694..27df034d 100644
 --- a/apps/server/src/vcs/VcsProcess.ts
 +++ b/apps/server/src/vcs/VcsProcess.ts
 @@ -26,6 +26,7 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
@@ -160,13 +371,17 @@ index a87e0694..5c94928f 100644
  
  export interface VcsProcessInput {
    readonly operation: string;
-@@ -293,6 +294,25 @@ export const make = Effect.gen(function* () {
+@@ -293,6 +294,29 @@ export const make = Effect.gen(function* () {
      input: VcsProcessInput,
      baseError: VcsProcessErrorContext,
    ) {
 +    if (isAgentPlaneWorkspace(input.cwd)) {
++      const isBackground = yield* BackgroundGitWork;
 +      const remote = yield* Effect.tryPromise({
-+        try: () => runSandboxCommand(input.cwd, input.command, input.args, input.stdin),
++        try: () =>
++          runSandboxCommand(input.cwd, input.command, input.args, input.stdin, {
++            allowWake: !isBackground,
++          }),
 +        catch: (cause) =>
 +          new VcsProcessSpawnError({
 +            ...baseError,

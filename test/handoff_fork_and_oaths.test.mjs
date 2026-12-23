@@ -682,6 +682,12 @@ test('SWARM5-004: session/resume + session/cancel after restart resolves thread-
     }
   }
 
+  const reloaded = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  reloaded.send(1, 'session/resume', { sessionId: draftSideSid });
+  assert.equal((await reloaded.next()).error, undefined);
+  reloaded.send(2, 'session/prompt', { sessionId: draftSideSid, prompt: [{ type: 'text', text: 'Continue without thread metadata' }] });
+  while ((await reloaded.next()).id !== 2) {}
+
   const cancelReqs = disp.requests.filter(
     r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations/${orphanInvId}/cancel`,
   );
@@ -690,7 +696,7 @@ test('SWARM5-004: session/resume + session/cancel after restart resolves thread-
   const resumedInvPosts = disp.requests.filter(
     r => r.method === 'POST' && r.path === `/v1/sessions/${FORKED_SESSION_ID}/invocations`,
   );
-  assert.equal(resumedInvPosts.length, 2, 'expected resumed prompt to target FORKED_SESSION_ID, not draftSideSid');
+  assert.equal(resumedInvPosts.length, 3, 'expected resumed prompt to target FORKED_SESSION_ID, not draftSideSid');
   assert.equal(
     disp.requests.filter(r => r.path.includes(draftSideSid)).length,
     0,
