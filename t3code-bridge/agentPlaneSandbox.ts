@@ -103,6 +103,10 @@ export function isAgentPlaneSandboxPath(rawPath: string): boolean {
   );
 }
 
+export function hasAgentPlaneClientConfig(): boolean {
+  return loadClientConfig() !== null;
+}
+
 export function isAgentPlaneWorkspace(cwd: string): boolean {
   return (readAgentPlaneStub(cwd) !== null || isAgentPlaneSandboxPath(cwd)) && loadClientConfig() !== null;
 }
