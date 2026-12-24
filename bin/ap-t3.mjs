@@ -645,7 +645,7 @@ async function invoke(method, params) {
       sandboxId: null,
       sandboxEndpointId: null,
       forkFromSessionId: rawForkFrom ?? null,
-      t3ThreadId: extractT3ThreadId(params),
+      t3ThreadId: extractT3ThreadId(params, process.env),
       modelId: requestedModel,
       thinkingLevel: requestedThinking,
       explicitModel: Boolean(params.modelId ?? params.model),
@@ -682,7 +682,7 @@ async function invoke(method, params) {
   validateId(sessionId);
   if (restoresSession(method)) {
     const existing = sessions.get(sessionId);
-    const incomingThreadId = extractT3ThreadId(params);
+    const incomingThreadId = extractT3ThreadId(params, process.env);
     const registryEntry = !existing ? lookupThreadSession(threadRegistryPath, incomingThreadId, sessionId) : null;
     const preResolvedHarness = existing?.harness ?? registryEntry?.harness ?? harness;
     const useRegistry = Boolean(
@@ -804,7 +804,7 @@ async function invoke(method, params) {
     });
     validateId(forked.session_id);
     const forkedHarness = forked.harness ?? targetHarness;
-    const forkedThreadId = extractT3ThreadId(params);
+    const forkedThreadId = extractT3ThreadId(params, process.env);
     sessions.set(forked.session_id, {
       dispatcherSessionId: forked.session_id,
       forkedFromSessionId: forked.forked_from_session_id ?? sourceDispatcherSessionId,
@@ -927,7 +927,10 @@ async function invoke(method, params) {
         confirmBrokerClosure: params.confirmBrokerClosure ?? params.confirm_broker_closure,
         repository: target.repository,
         project: target.project,
+        compartment: target.compartment,
+        policyRevision: target.policyRevision,
         template: target.template,
+        resumeFrom: session.harnessId,
       });
       session.dispatcherSessionId = handedOff.session_id ?? session.dispatcherSessionId ?? sessionId;
       session.harness = handedOff.harness ?? targetHarness;
@@ -1028,10 +1031,13 @@ async function invoke(method, params) {
             const handoffInfo = parseContextHandoffPrompt(message);
             const registrySource = handoffInfo?.sourceThreadId
               ? lookupThreadSession(threadRegistryPath, handoffInfo.sourceThreadId)
-              : null;
-            const initialPhase = session.forkFromSessionId || (handoffInfo?.kind === 'fork' && registrySource?.dispatcherSessionId)
+              : (session.t3ThreadId ? lookupThreadSession(threadRegistryPath, session.t3ThreadId) : null);
+            const isForkIntent = Boolean(session.forkFromSessionId || (handoffInfo?.kind === 'fork' && registrySource?.dispatcherSessionId));
+            const isSameThreadReuse = Boolean(!isForkIntent && registrySource?.dispatcherSessionId && !handoffInfo && registrySource.harness === sessionHarness);
+            const isHandoffIntent = Boolean(!isForkIntent && !isSameThreadReuse && registrySource?.dispatcherSessionId);
+            const initialPhase = isForkIntent
               ? { phase: 'forking_session', label: `Forking ${sessionHarness} session…` }
-              : (handoffInfo?.kind === 'handoff' && registrySource?.dispatcherSessionId
+              : (isHandoffIntent
                 ? { phase: 'handing_off_session', label: `Handing off to ${sessionHarness}…` }
                 : { phase: 'starting_session', label: `Launching ${sessionHarness}…` });
             lifecycleActivity.setBootPhase(initialPhase.phase, initialPhase.label);
@@ -1095,7 +1101,20 @@ async function invoke(method, params) {
                   throw err;
                 }
               }
-            } else if (handoffInfo?.kind === 'handoff' && registrySource?.dispatcherSessionId) {
+            } else if (isSameThreadReuse) {
+              const live = await getSession(dispatcherConfig, registrySource.dispatcherSessionId, { signal: cancel.signal }).catch(() => null);
+              if (live && !live.archived_at && !live.ended_at) {
+                effectiveSessionId = registrySource.dispatcherSessionId;
+                session.dispatcherSessionId = effectiveSessionId;
+                session.harness = live.harness ?? sessionHarness;
+                session.harnessId = live.harness_id ?? registrySource.harnessId ?? null;
+                session.sandboxId = live.sandbox_id ?? null;
+                session.sandboxEndpointId = live.sandbox_endpoint_id ?? null;
+                session.titleEmitted = true;
+                createdSession = live;
+                session.created = true;
+              }
+            } else if (isHandoffIntent) {
               try {
                 const handedOff = await handoffSession(dispatcherConfig, registrySource.dispatcherSessionId, {
                   targetHarness: sessionHarness,
@@ -1103,7 +1122,10 @@ async function invoke(method, params) {
                   thinkingLevel: session.thinkingLevel,
                   repository: target.repository,
                   project: target.project,
+                  compartment: target.compartment,
+                  policyRevision: target.policyRevision,
                   template: target.template,
+                  resumeFrom: registrySource.harnessId,
                   signal: cancel.signal,
                 });
                 validateId(handedOff.session_id);
@@ -1113,12 +1135,12 @@ async function invoke(method, params) {
                 session.harnessId = handedOff.harness_id ?? null;
                 session.sandboxId = handedOff.sandbox_id ?? null;
                 session.sandboxEndpointId = handedOff.sandbox_endpoint_id ?? null;
-                session.t3ThreadId = session.t3ThreadId ?? handoffInfo.sourceThreadId;
+                session.t3ThreadId = session.t3ThreadId ?? handoffInfo?.sourceThreadId;
                 session.titleEmitted = true;
                 createdSession = handedOff;
                 session.created = true;
               } catch (err) {
-                if (!(err instanceof ProtocolError) || (err.statusCode !== 404 && err.statusCode !== 409)) {
+                if (!(err instanceof ProtocolError) || err.statusCode !== 404) {
                   throw err;
                 }
               }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -219,6 +220,26 @@ async function startMockDispatcher(t, {
         res.write(`data: ${JSON.stringify(ev)}\n\n`);
       }
       res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && /^\/v1\/sessions\/[0-9a-f]{32}$/.test(parsed.pathname)) {
+      const sid = parsed.pathname.split('/').at(-1);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        session_id: sid,
+        harness: 'codex',
+        harness_id: 'a0'.repeat(16),
+        model_id: 'gpt-6.3-astra',
+        project: 'owner/repo',
+        repository: 'owner/repo',
+        compartment: 'comp-1',
+        policy_revision: 'rev-1',
+        workspace_seconds: 3600,
+        sandbox_id: SANDBOX_ID,
+        sandbox_endpoint_id: SANDBOX_ENDPOINT_ID,
+        status: 'running',
+      }));
       return;
     }
 
@@ -701,5 +722,80 @@ test('SWARM5-004: session/resume + session/cancel after restart resolves thread-
     disp.requests.filter(r => r.path.includes(draftSideSid)).length,
     0,
     'resumed side-chat must not call Dispatcher with local draftSideSid',
+  );
+});
+
+test('BUG4-AGENT-SWITCH: switching agents on an existing T3 thread preserves sandbox via signed handoff even without handoff prompt wrapper and never silently drops sandbox on 409', { timeout: 10000 }, async t => {
+  let handoffAttempts = 0;
+  const disp = await startMockDispatcher(t, {
+    onHandoff: (_sid, _body) => {
+      handoffAttempts += 1;
+      if (handoffAttempts === 2) {
+        return { status: 409, body: { error: 'operation_conflict' } };
+      }
+      return null;
+    },
+  });
+  const { home, apNoop } = createSharedHome(t, disp.dispatcherUrl);
+  const { privateKey } = generateKeyPairSync('ed25519');
+  writeFileSync(join(home, 'operator-private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  writeFileSync(join(home, 'client.json'), JSON.stringify({
+    dispatcher_url: disp.dispatcherUrl,
+    broker_id: 'test-broker',
+    compartment: 'comp-1',
+    policy_revision: 'rev-1',
+    repository: 'owner/repo',
+    project: 'owner/repo',
+  }));
+
+  const t3ThreadId = '7679db80-42a6-45eb-b4ff-9fad7645b1c1';
+
+  const codexClient = await spawnClient(t, { home, apNoop, harness: 'codex' });
+  codexClient.send(1, 'session/new', { threadId: t3ThreadId });
+  const { result: { sessionId: codexSid } } = await codexClient.next();
+  codexClient.send(2, 'session/prompt', { sessionId: codexSid, prompt: [{ type: 'text', text: 'Make 17 commits' }] });
+  while ((await codexClient.next()).id !== 2) {}
+
+  const claudeClient = await spawnClient(t, { home, apNoop, harness: 'claude' });
+  claudeClient.send(1, 'session/new', { threadId: t3ThreadId });
+  const { result: { sessionId: claudeSid } } = await claudeClient.next();
+  claudeClient.send(2, 'session/prompt', { sessionId: claudeSid, prompt: [{ type: 'text', text: 'Continue with the 17 unpushed commits' }] });
+  while (true) {
+    const msg = await claudeClient.next();
+    if (msg.id === 2) {
+      assert.equal(msg.result.stopReason, 'end_turn');
+      break;
+    }
+  }
+
+  const createPosts = disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions');
+  assert.equal(createPosts.length, 1, 'switching agents on the same T3 thread must not create a second blank session');
+  const handoffPosts = disp.requests.filter(r => r.method === 'POST' && r.path === `/v1/sessions/${SOURCE_SESSION_ID}/handoff`);
+  assert.equal(handoffPosts.length, 1, 'switching agents on the same T3 thread must hand off the existing session');
+  assert.equal(handoffPosts[0].body.target_harness, 'claude');
+  assert.equal(typeof handoffPosts[0].body.launch, 'string', 'hosted handoff must include signed operator launch JWS');
+  const launchClaims = JSON.parse(Buffer.from(handoffPosts[0].body.launch.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(launchClaims.handoff, true);
+  assert.equal(launchClaims.session_id, SOURCE_SESSION_ID);
+  assert.equal(launchClaims.harness, 'claude');
+  assert.equal(launchClaims.resume_from, 'a0'.repeat(16));
+
+  const piClient = await spawnClient(t, { home, apNoop, harness: 'pi' });
+  piClient.send(1, 'session/new', { threadId: t3ThreadId });
+  const { result: { sessionId: piSid } } = await piClient.next();
+  piClient.send(2, 'session/prompt', { sessionId: piSid, prompt: [{ type: 'text', text: 'Switch again during conflict' }] });
+  let conflictMsg;
+  while (true) {
+    const msg = await piClient.next();
+    if (msg.id === 2) {
+      conflictMsg = msg;
+      break;
+    }
+  }
+  assert.ok(conflictMsg.error, 'handoff 409 conflict must fail closed instead of silently creating a blank sandbox');
+  assert.equal(
+    disp.requests.filter(r => r.method === 'POST' && r.path === '/v1/sessions').length,
+    1,
+    'handoff 409 conflict must never fall back to POST /v1/sessions',
   );
 });
