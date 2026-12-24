@@ -10,7 +10,9 @@ import {
   diffCumulativeUsage,
   inferProvider,
   recordUsageTurn,
+  repairCodexUsageLogs,
   resolveUsageSink,
+  syncCodexSessionUsageCalls,
 } from '../lib/usage-log.mjs';
 
 function decodeProtobufFields(bytes) {
@@ -332,4 +334,144 @@ describe('T3 Pi-format usage log (BUG-012)', () => {
       rmSync(fakeHome, { recursive: true, force: true });
     }
   });
+  it('diffCumulativeUsage preserves OpenAI cached_input_tokens semantics without double-counting into totalInput', () => {
+    const turn1 = diffCumulativeUsage(
+      { input_tokens: 405912, output_tokens: 5379, cached_input_tokens: 137600 },
+      null,
+    );
+    const turn2 = diffCumulativeUsage(
+      { input_tokens: 551027, output_tokens: 6902, cached_input_tokens: 158336 },
+      turn1.nextSnapshot,
+    );
+    assert.equal(turn2.delta.input_tokens, 145115);
+    assert.equal(turn2.delta.output_tokens, 1523);
+    assert.equal(turn2.delta.cached_input_tokens, 20736);
+
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-usage-diff-'));
+    try {
+      const res = recordUsageTurn({
+        sessionId: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+        invocationId: 'inv-2',
+        harness: 'codex',
+        model: 'gpt-6.3-astra',
+        rawUsage: turn2.delta,
+        env: { HOME: fakeHome, CODEX_HOME: join(fakeHome, '.codex') },
+        now: new Date('2026-12-24T16:33:15.000Z'),
+      });
+      const lines = readFileSync(res.filePath, 'utf8').trim().split('\n').map(JSON.parse);
+      const usage = lines[2].payload.info.last_token_usage;
+      assert.equal(usage.input_tokens, 145115);
+      assert.equal(usage.cached_input_tokens, 20736);
+      assert.equal(usage.output_tokens, 1523);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('syncCodexSessionUsageCalls writes one per-request token_count per Broker call and repairs inflated rollouts', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-usage-repair-'));
+    const env = { HOME: fakeHome, CODEX_HOME: join(fakeHome, '.codex') };
+    const sid = '55ef2135b1288afee25b2ef2760f474a';
+    try {
+      recordUsageTurn({
+        sessionId: sid,
+        invocationId: 'turn-1',
+        harness: 'codex',
+        model: 'gpt-6.3-astra',
+        rawUsage: { input_tokens: 405912, output_tokens: 5379, cached_input_tokens: 137600 },
+        env,
+        now: new Date('2026-12-23T23:55:00.000Z'),
+      });
+      recordUsageTurn({
+        sessionId: sid,
+        invocationId: 'turn-2',
+        harness: 'codex',
+        model: 'gpt-6.3-astra',
+        rawUsage: { input_tokens: 551027, output_tokens: 6902, cached_input_tokens: 158336 },
+        env,
+        now: new Date('2026-12-24T16:33:15.000Z'),
+      });
+
+      const day23Path = join(fakeHome, '.codex', 'sessions', '2026', '12', '23', `rollout-${sid}.jsonl`);
+      const day24Dir = join(fakeHome, '.codex', 'sessions', '2026', '12', '24');
+      assert.ok(existsSync(day23Path));
+
+      const foreignPath = join(day24Dir, 'rollout-local-codex-session.jsonl');
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(foreignPath, '{"type":"session_meta","payload":{"id":"local-codex-session"}}\n');
+
+      const brokerCalls = [
+        {
+          number: 1,
+          route: 'responses',
+          model_id: 'gpt-6.3-astra',
+          input_tokens: 120000,
+          output_tokens: 1800,
+          cache_read_tokens: 80000,
+          input_includes_cache_read: true,
+          finished_at: '2026-12-24T16:05:00.000Z',
+        },
+        {
+          number: 2,
+          route: 'responses',
+          model_id: 'gpt-6.3-astra',
+          input_tokens: 140000,
+          output_tokens: 2100,
+          cache_read_tokens: 100000,
+          input_includes_cache_read: true,
+          finished_at: '2026-12-24T16:07:30.000Z',
+        },
+        {
+          number: 3,
+          route: 'responses',
+          model_id: 'gpt-6.3-astra',
+          input_tokens: 145115,
+          output_tokens: 1523,
+          cache_read_tokens: 110000,
+          input_includes_cache_read: true,
+          finished_at: '2026-12-24T16:33:10.000Z',
+        },
+      ];
+
+      const fetched = [];
+      const summary = await repairCodexUsageLogs({
+        env,
+        fetchCalls: async (sessionId) => {
+          fetched.push(sessionId);
+          return sessionId === sid ? brokerCalls : [];
+        },
+      });
+
+      assert.deepEqual(fetched, [sid]);
+      assert.equal(summary.repaired, 1);
+
+      assert.equal(existsSync(day23Path), false);
+
+      const repairedPath = join(day24Dir, `rollout-${sid}.jsonl`);
+      const lines = readFileSync(repairedPath, 'utf8').trim().split('\n').map(JSON.parse);
+      const tokenEvents = lines.filter((l) => l.type === 'event_msg' && l.payload?.type === 'token_count');
+      assert.equal(tokenEvents.length, 3);
+      assert.deepEqual(
+        tokenEvents.map((e) => e.payload.info.last_token_usage.input_tokens),
+        [120000, 140000, 145115],
+      );
+      assert.deepEqual(
+        tokenEvents.map((e) => e.payload.info.last_token_usage.cached_input_tokens),
+        [80000, 100000, 110000],
+      );
+
+      const secondSync = syncCodexSessionUsageCalls({ sessionId: sid, calls: brokerCalls, env });
+      assert.ok(secondSync);
+      const linesAfter = readFileSync(repairedPath, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(linesAfter.length, lines.length);
+
+      assert.equal(
+        readFileSync(foreignPath, 'utf8'),
+        '{"type":"session_meta","payload":{"id":"local-codex-session"}}\n',
+      );
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
 });
