@@ -34,12 +34,29 @@ interface CachedMcpToken {
 }
 
 const sessionCache = new Map<string, ResolvedSession>();
+const negativeCache = new Map<string, number>();
 const inFlightResolutions = new Map<string, Promise<ResolvedSession | null>>();
 const mcpTokenCache = new Map<string, CachedMcpToken>();
-const unwakeableSandboxes = new Set<string>();
+const unwakeableSandboxes = new Map<string, number>();
+const wakeInFlightByKey = new Map<string, Promise<ResolvedSession | null>>();
 let lastResolvedSession: ResolvedSession | null = null;
-let wakeInFlight: Promise<ResolvedSession | null> | null = null;
 const SESSION_CACHE_TTL_MS = 30_000;
+const NEGATIVE_CACHE_TTL_MS = 15_000;
+const UNWAKEABLE_TTL_MS = 60_000;
+
+function isUnwakeable(sandboxId: string): boolean {
+  const until = unwakeableSandboxes.get(sandboxId);
+  if (until === undefined) return false;
+  if (Date.now() >= until) {
+    unwakeableSandboxes.delete(sandboxId);
+    return false;
+  }
+  return true;
+}
+
+function markUnwakeable(sandboxId: string): void {
+  unwakeableSandboxes.set(sandboxId, Date.now() + UNWAKEABLE_TTL_MS);
+}
 
 function shellQuote(arg: string): string {
   if (arg === "") return "''";
@@ -215,6 +232,8 @@ export function isMissingForgeCredentialError(err: unknown): boolean {
 function invalidateSessionCache(cwd: string, session?: ResolvedSession): void {
   const cacheKey = NodePath.resolve(cwd);
   sessionCache.delete(cacheKey);
+  negativeCache.delete(`${cacheKey}:wake`);
+  negativeCache.delete(`${cacheKey}:nowake`);
   if (session) {
     mcpTokenCache.delete(`${session.sessionId}:${session.sandboxId}`);
     if (lastResolvedSession?.sandboxId === session.sandboxId) {
@@ -246,13 +265,32 @@ export async function resolveAgentPlaneSession(
     return lastResolvedSession;
   }
 
+  if (!stub && isAgentPlaneSandboxPath(cwd)) {
+    return null;
+  }
+
   const flightKey = `${cacheKey}:${allowWake ? "wake" : "nowake"}`;
+  const negUntil = negativeCache.get(flightKey);
+  if (negUntil !== undefined) {
+    if (Date.now() < negUntil) return null;
+    negativeCache.delete(flightKey);
+  }
   const existing = inFlightResolutions.get(flightKey);
   if (existing) return existing;
 
-  const promise = resolveAgentPlaneSessionUncached(cwd, cacheKey, stub, cfg, allowWake).finally(() => {
-    inFlightResolutions.delete(flightKey);
-  });
+  const promise = resolveAgentPlaneSessionUncached(cwd, cacheKey, stub, cfg, allowWake)
+    .then((resolved) => {
+      if (resolved) {
+        negativeCache.delete(`${cacheKey}:wake`);
+        negativeCache.delete(`${cacheKey}:nowake`);
+      } else {
+        negativeCache.set(flightKey, Date.now() + NEGATIVE_CACHE_TTL_MS);
+      }
+      return resolved;
+    })
+    .finally(() => {
+      inFlightResolutions.delete(flightKey);
+    });
   inFlightResolutions.set(flightKey, promise);
   return promise;
 }
@@ -351,16 +389,13 @@ async function resolveAgentPlaneSessionUncached(
   if (!allowWake) {
     return null;
   }
-  if (wakeInFlight) {
-    const woken = await wakeInFlight;
-    if (woken) {
-      sessionCache.set(cacheKey, woken);
-      return woken;
-    }
+  const existingWake = wakeInFlightByKey.get(cacheKey);
+  if (existingWake) {
+    return existingWake;
   }
   const doWake = async (): Promise<ResolvedSession | null> => {
     for (const candidate of suspendedCandidates.slice(-5).reverse()) {
-      if (unwakeableSandboxes.has(candidate.sandboxId)) continue;
+      if (isUnwakeable(candidate.sandboxId)) continue;
       try {
         const wakeRes = await fetch(
           `${cfg.dispatcherUrl}/v1/sessions/${encodeURIComponent(candidate.sessionId)}/sandbox/wake`,
@@ -390,7 +425,7 @@ async function resolveAgentPlaneSessionUncached(
             return resolved;
           }
         } else if (wakeRes.status === 409) {
-          unwakeableSandboxes.add(candidate.sandboxId);
+          markUnwakeable(candidate.sandboxId);
           continue;
         }
       } catch (err) {
@@ -425,7 +460,7 @@ async function resolveAgentPlaneSessionUncached(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/409|operation_conflict/i.test(msg)) {
-          unwakeableSandboxes.add(candidate.sandboxId);
+          markUnwakeable(candidate.sandboxId);
         }
         console.error(`[ap-sandbox] workspace wake failed session=${candidate.sessionId} sandbox=${candidate.sandboxId}: ${msg}`);
       }
@@ -461,11 +496,11 @@ async function resolveAgentPlaneSessionUncached(
     }
     return null;
   };
-  wakeInFlight = doWake().finally(() => {
-    wakeInFlight = null;
+  const wakePromise = doWake().finally(() => {
+    wakeInFlightByKey.delete(cacheKey);
   });
-  return wakeInFlight;
-  return null;
+  wakeInFlightByKey.set(cacheKey, wakePromise);
+  return wakePromise;
 }
 
 async function getOperatorMcpToken(

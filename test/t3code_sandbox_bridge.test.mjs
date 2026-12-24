@@ -318,3 +318,83 @@ test('isMissingForgeCredentialError recognizes missing GitHub credentials in T3 
     false,
   );
 });
+
+test('concurrent wake for project A never poisons project B session cache', async (t) => {
+  const sessionA = '11111111111111111111111111111111';
+  const sandboxA = '22222222222222222222222222222222';
+  let releaseWake;
+  const wakeGate = new Promise((resolve) => { releaseWake = resolve; });
+
+  const { url: baseUrl } = await startServer(t, (req, res) => {
+    if (req.url === '/v1/sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sessions: [] }));
+      return;
+    }
+    if (req.url === '/v1/workspaces') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        workspaces: [
+          { session_id: sessionA, sandbox_id: sandboxA, status: 'suspended', project: 'org/proj-a', repositories: ['org/proj-a'] },
+        ],
+        next_after: null,
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === `/v1/sessions/${sessionA}/sandbox/wake`) {
+      wakeGate.then(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ sandbox_id: sandboxA, status: 'running' }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const { workspaceDir } = setupApClientEnv(t, { dispatcherUrl: baseUrl, brokerUrl: baseUrl, mcpGatewayUrl: baseUrl });
+  const baseDir = path.dirname(workspaceDir);
+  const cwdA = path.join(baseDir, 'proj-a');
+  const cwdB = path.join(baseDir, 'proj-b');
+  fs.mkdirSync(cwdA, { recursive: true });
+  fs.mkdirSync(cwdB, { recursive: true });
+  fs.writeFileSync(path.join(cwdA, '.agent-plane.json'), JSON.stringify({ project: 'org/proj-a', repository: 'org/proj-a' }));
+  fs.writeFileSync(path.join(cwdB, '.agent-plane.json'), JSON.stringify({ project: 'org/proj-b', repository: 'org/proj-b' }));
+
+  const pA = sandbox.resolveAgentPlaneSession(cwdA, { allowWake: true });
+  await new Promise((r) => setTimeout(r, 30));
+  const pB = sandbox.resolveAgentPlaneSession(cwdB, { allowWake: true });
+  releaseWake();
+  const [resA, resB] = await Promise.all([pA, pB]);
+
+  assert.equal(resA?.sessionId, sessionA);
+  assert.equal(resB, null, 'project B must NOT inherit project A waking session');
+});
+
+test('negative cache throttles repeated Dispatcher lookups for projects without a running sandbox', async (t) => {
+  let sessionsHits = 0;
+  const { url: baseUrl } = await startServer(t, (req, res) => {
+    if (req.url === '/v1/sessions') {
+      sessionsHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sessions: [] }));
+      return;
+    }
+    if (req.url === '/v1/workspaces') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ workspaces: [], next_after: null }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const { workspaceDir } = setupApClientEnv(t, { dispatcherUrl: baseUrl, brokerUrl: baseUrl, mcpGatewayUrl: baseUrl });
+  const cwdIdle = path.join(path.dirname(workspaceDir), 'idle-proj');
+  fs.mkdirSync(cwdIdle, { recursive: true });
+  fs.writeFileSync(path.join(cwdIdle, '.agent-plane.json'), JSON.stringify({ project: 'org/idle-proj', repository: 'org/idle-proj' }));
+
+  for (let i = 0; i < 5; i += 1) {
+    const res = await sandbox.resolveAgentPlaneSession(cwdIdle, { allowWake: false });
+    assert.equal(res, null);
+  }
+  assert.equal(sessionsHits, 1, 'repeated misses within TTL must be served from negative cache');
+});
