@@ -12,6 +12,7 @@ import {
   discoverModels,
   forkSession,
   getSession,
+  getUsageCalls,
   transcriptMessages,
   handoffSession,
   listSessions,
@@ -25,6 +26,7 @@ import { formatInlineTextAttachment, inlineT3AttachmentFilePath, inlineT3FileAtt
 import { validateImageDataUri } from '../lib/html_sanitize.mjs';
 import { previewCommand, runPreview } from '../lib/preview.mjs';
 import { installProviderSettings, parseGitRemoteFromCwd, syncProjects } from '../lib/sync.mjs';
+import { repairCodexUsageLogs } from '../lib/usage-log.mjs';
 import { T3McpProxy } from '../lib/t3_mcp_proxy.mjs';
 import {
   extractT3ThreadId,
@@ -72,7 +74,10 @@ if (syncProjectsDir !== undefined) {
     token,
     targetDir: syncProjectsDir,
   });
-  writeFileSync(1, JSON.stringify(result, null, 2) + '\n');
+  const usageRepair = await repairCodexUsageLogs({
+    fetchCalls: (sid) => getUsageCalls({ dispatcherUrl: clientData.dispatcher_url, token }, sid),
+  }).catch(() => null);
+  writeFileSync(1, JSON.stringify({ ...result, ...(usageRepair ? { usageRepair } : {}) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -580,6 +585,11 @@ async function invoke(method, params) {
     initialized = true;
     interactive = params.clientInfo?.name === 't3-code';
     await refreshCatalog(defaultTarget, harness, { allowEmpty: true });
+    if (harness === 'codex' && dispatcherConfig?.dispatcherUrl && dispatcherConfig?.token) {
+      repairCodexUsageLogs({
+        fetchCalls: (sid) => getUsageCalls(dispatcherConfig, sid),
+      }).catch(() => {});
+    }
     return {
       protocolVersion: 1,
       agentInfo: { name: 'agent-plane-t3', title: harnessMeta.title, version: '0.2.0' },

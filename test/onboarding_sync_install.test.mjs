@@ -70,7 +70,7 @@ test('syncProjects and --sync-projects create zero-code workspace stubs from Dis
       }));
       return;
     }
-    if (url.pathname === '/v1/models/validate') {
+    if (req.url === '/v1/models/validate') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ valid: true, project: 'puma/puma' }));
       return;
@@ -172,7 +172,7 @@ test('ap-t3 routes a local git checkout via .git/config remote.origin.url even w
       }));
       return;
     }
-    if (url.pathname === '/v1/models/validate') {
+    if (req.url === '/v1/models/validate') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ valid: true, project: 'puma/puma' }));
       return;
