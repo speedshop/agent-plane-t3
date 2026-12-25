@@ -148,6 +148,65 @@ index e3da77e5..afb4cddd 100644
                () => Effect.void,
              ),
            );
+diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
+index a724c1f9..aeb74b1a 100644
+--- a/apps/server/src/serverRuntimeStartup.ts
++++ b/apps/server/src/serverRuntimeStartup.ts
+@@ -58,6 +58,7 @@ import { getServerOwners } from "./telemetry/Identify.ts";
+ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+ import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
++import { hasAgentPlaneClientConfig, syncAgentPlaneCatalogProjects } from "./agentPlaneSandbox.ts";
+ 
+ export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
+   "ServerRuntimeStartupError",
+@@ -662,6 +663,46 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
+       forkParked,
+     );
+ 
++    const projectService = yield* ProjectService.ProjectService;
++    const syncAgentPlaneProjects = Effect.gen(function* () {
++      const catalogProjects = yield* Effect.tryPromise(() =>
++        syncAgentPlaneCatalogProjects(serverConfig.baseDir),
++      );
++      const randomUUID = random.uuidV4();
++      for (const item of catalogProjects) {
++        yield* projectService
++          .bootstrap({
++            commandId: CommandId.make(yield* randomUUID),
++            projectId: ProjectId.make(yield* randomUUID),
++            title: item.title,
++            workspaceRoot: item.workspaceRoot,
++          })
++          .pipe(
++            Effect.catch((cause) =>
++              Effect.logWarning("Failed to register Agent Plane catalog project", {
++                project: item.name,
++                workspaceRoot: item.workspaceRoot,
++                cause,
++              }),
++            ),
++          );
++      }
++    }).pipe(
++      Effect.catch((cause) =>
++        Effect.logWarning("Failed to sync Agent Plane catalog projects", { cause }),
++      ),
++    );
++    const syncAgentPlaneProjectsPeriodically = Effect.gen(function* () {
++      yield* Effect.sleep(Duration.seconds(60));
++      yield* syncAgentPlaneProjects;
++    }).pipe(Effect.forever);
++    if (hasAgentPlaneClientConfig()) {
++      yield* runStartupPhase("projects.agent-plane-sync", syncAgentPlaneProjects).pipe(
++        Effect.andThen(syncAgentPlaneProjectsPeriodically),
++        forkParked,
++      );
++    }
++
+     const importPendingTranscripts = legacyV1ThreadImporter.importPendingTranscripts.pipe(
+       Effect.tap((summary) =>
+         summary.importedThreadCount === 0
 diff --git a/apps/server/src/terminal/NodePtyAdapter.ts b/apps/server/src/terminal/NodePtyAdapter.ts
 index 63d4350d..f7bdfb68 100644
 --- a/apps/server/src/terminal/NodePtyAdapter.ts
@@ -178,6 +237,32 @@ index 63d4350d..f7bdfb68 100644
              cwd: input.cwd,
              cols: input.cols,
              rows: input.rows,
+diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
+index dea46484..716a44bd 100644
+--- a/apps/server/src/usage/UsageService.ts
++++ b/apps/server/src/usage/UsageService.ts
+@@ -751,10 +751,9 @@ export const make = Effect.gen(function* () {
+     return yield* Effect.forEach(
+       entries.filter(
+         ([, instance]) =>
+-          usageInstanceEnabled(instance) &&
+-          (access === "allowed"
++          access === "allowed"
+             ? instance.usageAccess === "allowed"
+-            : instance.usageAccess === undefined),
++            : usageInstanceEnabled(instance) && instance.usageAccess === undefined,
+       ),
+       Effect.fnUntraced(function* ([id, instance]) {
+         const instanceConfig: ProviderUsageInstance<Config> = {
+@@ -1995,7 +1994,7 @@ export const make = Effect.gen(function* () {
+       // With no enabled usage grant, no reader can return history, so a cold provisional answer
+       // skips the remote pricing fetch while still loading saved rates and their background refresh.
+       const hasAllowedUsageInstance = Object.values(settings.providerInstances).some(
+-        (instance) => instance.usageAccess === "allowed" && usageInstanceEnabled(instance),
++        (instance) => instance.usageAccess === "allowed",
+       );
+       const skipsPricing = provisional && !fromMemory && !hasAllowedUsageInstance;
+       const [, collected] = yield* Effect.all(
 diff --git a/apps/server/src/vcs/GitVcsDriverCore.ts b/apps/server/src/vcs/GitVcsDriverCore.ts
 index 9ff9939d..eb717cce 100644
 --- a/apps/server/src/vcs/GitVcsDriverCore.ts
@@ -524,29 +609,3 @@ index 62ebe0a6..d6ca0b8b 100644
      yield* knownWorkspaces.assertContains(input.cwd);
      const target = yield* resolveWriteTarget(input);
      const realTargetPath = target.realTargetPath;
-diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
-index 163f0cd7..f84b5a1b 100644
---- a/apps/server/src/usage/UsageService.ts
-+++ b/apps/server/src/usage/UsageService.ts
-@@ -761,10 +761,9 @@ export const make = Effect.gen(function* () {
-     return yield* Effect.forEach(
-       entries.filter(
-         ([, instance]) =>
--          usageInstanceEnabled(instance) &&
--          (access === "allowed"
-+          access === "allowed"
-             ? instance.usageAccess === "allowed"
--            : instance.usageAccess === undefined),
-+            : usageInstanceEnabled(instance) && instance.usageAccess === undefined,
-       ),
-       Effect.fnUntraced(function* ([id, instance]) {
-         const instanceConfig: ProviderUsageInstance<Config> = {
-@@ -2012,7 +2011,7 @@ export const make = Effect.gen(function* () {
-       // With no enabled usage grant, no reader can return history, so a cold provisional answer
-       // skips the remote pricing fetch while still loading saved rates and their background refresh.
-       const hasAllowedUsageInstance = Object.values(settings.providerInstances).some(
--        (instance) => instance.usageAccess === "allowed" && usageInstanceEnabled(instance),
-+        (instance) => instance.usageAccess === "allowed",
-       );
-       const skipsPricing = provisional && !fromMemory && !hasAllowedUsageInstance;
-       const [, collected] = yield* Effect.all(

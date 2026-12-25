@@ -731,3 +731,219 @@ export async function resolveTerminalAttachCommand(
     args: ["--home", cfg.homeDir, "resume", session.sessionId],
   };
 }
+
+const CATALOG_SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const CATALOG_GITHUB_URL_RE = /(?:github\.com[/:])([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i;
+
+export interface SyncedCatalogProject {
+  readonly name: string;
+  readonly title: string;
+  readonly workspaceRoot: string;
+  readonly repository?: string;
+  readonly template?: string;
+}
+
+function extractCatalogGithubSlug(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const urlMatch = trimmed.match(CATALOG_GITHUB_URL_RE);
+  if (urlMatch) {
+    const owner = urlMatch[1];
+    const repo = urlMatch[2];
+    if (
+      owner &&
+      repo &&
+      CATALOG_SAFE_SEGMENT.test(owner) &&
+      CATALOG_SAFE_SEGMENT.test(repo) &&
+      owner !== "." &&
+      owner !== ".." &&
+      repo !== "." &&
+      repo !== ".."
+    ) {
+      return `${owner}/${repo}`;
+    }
+    return null;
+  }
+
+  const parts = trimmed.split("/");
+  if (
+    parts.length === 2 &&
+    CATALOG_SAFE_SEGMENT.test(parts[0]!) &&
+    CATALOG_SAFE_SEGMENT.test(parts[1]!) &&
+    parts[0] !== "." &&
+    parts[0] !== ".." &&
+    parts[1] !== "." &&
+    parts[1] !== ".."
+  ) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return null;
+}
+
+function catalogProjectDirSlug(name: unknown): string | null {
+  if (typeof name !== "string") return null;
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split("/");
+  if (
+    parts.length > 2 ||
+    parts.some((part) => !CATALOG_SAFE_SEGMENT.test(part) || part === "." || part === "..")
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function pruneStaleCatalogProjectStubs(
+  resolvedProjectsRoot: string,
+  expectedDirs: ReadonlySet<string>,
+): void {
+  const visit = (dir: string, depth: number) => {
+    let entries: NodeFS.Dirent[];
+    try {
+      entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const child = NodePath.resolve(dir, entry.name);
+      if (!child.startsWith(resolvedProjectsRoot + NodePath.sep)) continue;
+      if (depth < 2) {
+        visit(child, depth + 1);
+      }
+
+      if (expectedDirs.has(child)) continue;
+
+      let childEntries: NodeFS.Dirent[];
+      try {
+        childEntries = NodeFS.readdirSync(child, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      if (
+        childEntries.length === 1 &&
+        childEntries[0]!.isFile() &&
+        childEntries[0]!.name === ".agent-plane.json"
+      ) {
+        try {
+          NodeFS.unlinkSync(NodePath.join(child, ".agent-plane.json"));
+          NodeFS.rmdirSync(child);
+        } catch {
+          // Ignore races with concurrent readers/writers.
+        }
+      } else if (childEntries.length === 0) {
+        try {
+          NodeFS.rmdirSync(child);
+        } catch {
+          // Ignore non-empty or concurrent changes.
+        }
+      }
+    }
+  };
+
+  visit(resolvedProjectsRoot, 1);
+}
+
+export async function syncAgentPlaneCatalogProjects(
+  baseDir: string,
+): Promise<SyncedCatalogProject[]> {
+  const cfg = loadClientConfig();
+  if (!cfg) return [];
+
+  const response = await fetch(`${cfg.dispatcherUrl}/v1/projects`, {
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${cfg.operatorToken}`,
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Dispatcher /v1/projects returned HTTP ${response.status}`);
+  }
+  const body = (await response.json()) as { projects?: unknown };
+  if (!Array.isArray(body?.projects)) {
+    throw new Error("Dispatcher /v1/projects returned a malformed payload");
+  }
+
+  const projectsRoot = NodePath.join(baseDir, "projects");
+  NodeFS.mkdirSync(projectsRoot, { recursive: true });
+  const resolvedProjectsRoot = NodePath.resolve(projectsRoot);
+  const synced: SyncedCatalogProject[] = [];
+  const expectedDirs = new Set<string>();
+
+  for (const rawProject of body.projects) {
+    if (!rawProject || typeof rawProject !== "object") continue;
+    const project = rawProject as Record<string, unknown>;
+    const name = typeof project["name"] === "string" ? project["name"].trim() : "";
+    const dirSlug = catalogProjectDirSlug(name);
+    if (!dirSlug) continue;
+
+    const target = NodePath.resolve(projectsRoot, dirSlug);
+    if (!target.startsWith(resolvedProjectsRoot + NodePath.sep)) continue;
+
+    const repoCandidates: unknown[] = [
+      project["repository"],
+      ...(Array.isArray(project["repositories"])
+        ? project["repositories"].map((r) =>
+            typeof r === "string"
+              ? r
+              : r && typeof r === "object"
+                ? (r as Record<string, unknown>)["url"]
+                : null,
+          )
+        : []),
+    ];
+    let primaryRepo: string | undefined;
+    for (const candidate of repoCandidates) {
+      const slug = extractCatalogGithubSlug(candidate);
+      if (slug) {
+        primaryRepo = slug;
+        break;
+      }
+    }
+
+    const rawTitle = typeof project["title"] === "string" ? project["title"].trim() : "";
+    const title = rawTitle || name;
+    const template =
+      typeof project["default_template"] === "string" && project["default_template"].trim()
+        ? project["default_template"].trim()
+        : undefined;
+
+    NodeFS.mkdirSync(target, { recursive: true });
+    const meta: Record<string, string> = { project: name };
+    if (rawTitle) meta["title"] = rawTitle;
+    if (primaryRepo) meta["repository"] = primaryRepo;
+    if (template) meta["template"] = template;
+
+    const markerPath = NodePath.join(target, ".agent-plane.json");
+    const serialized = `${JSON.stringify(meta, null, 2)}\n`;
+    let current: string | null = null;
+    try {
+      if (NodeFS.existsSync(markerPath)) {
+        current = NodeFS.readFileSync(markerPath, "utf8");
+      }
+    } catch {
+      current = null;
+    }
+    if (current !== serialized) {
+      NodeFS.writeFileSync(markerPath, serialized, "utf8");
+    }
+
+    expectedDirs.add(target);
+    synced.push({
+      name,
+      title,
+      workspaceRoot: target,
+      ...(primaryRepo ? { repository: primaryRepo } : {}),
+      ...(template ? { template } : {}),
+    });
+  }
+
+  pruneStaleCatalogProjectStubs(resolvedProjectsRoot, expectedDirs);
+  return synced;
+}
