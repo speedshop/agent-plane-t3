@@ -834,13 +834,11 @@ function pruneStaleCatalogProjectStubs(
           NodeFS.unlinkSync(NodePath.join(child, ".agent-plane.json"));
           NodeFS.rmdirSync(child);
         } catch {
-          // Ignore races with concurrent readers/writers.
         }
       } else if (childEntries.length === 0) {
         try {
           NodeFS.rmdirSync(child);
         } catch {
-          // Ignore non-empty or concurrent changes.
         }
       }
     }

@@ -95,7 +95,6 @@ test('syncProjects and --sync-projects create pruned zero-code workspace stubs w
   writeFileSync(join(clientHome, 'operator.token'), 'op-secret-token\n');
 
   const t3Home = join(tmp, 't3-home');
-  // Seed a stale 2-segment stub, a stale 1-segment stub, and a non-stub user folder.
   mkdirSync(join(t3Home, 'projects', 'old-org', 'old-repo'), { recursive: true });
   writeFileSync(join(t3Home, 'projects', 'old-org', 'old-repo', '.agent-plane.json'), JSON.stringify({ project: 'old-org/old-repo' }));
   mkdirSync(join(t3Home, 'projects', 'legacy-flat'), { recursive: true });
@@ -122,16 +121,12 @@ test('syncProjects and --sync-projects create pruned zero-code workspace stubs w
   assert.equal(existsSync(join(t3Home, 'projects', 'old-org')), false, 'stale 2-segment stub and empty parent must be pruned');
   assert.equal(existsSync(join(t3Home, 'projects', 'legacy-flat')), false, 'stale 1-segment stub must be pruned');
   assert.equal(existsSync(join(t3Home, 'projects', 'custom-user-dir', 'notes.txt')), true, 'non-stub user files must never be pruned');
-
-  // Dispatcher failure must throw without pruning existing stubs.
   failProjects = true;
   await assert.rejects(
     syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home }),
     /HTTP 503/,
   );
   assert.equal(existsSync(join(t3Home, 'projects', 'puma', 'puma', '.agent-plane.json')), true);
-
-  // Removing a project from catalog prunes its stub on the next successful sync.
   failProjects = false;
   currentProjects = [currentProjects[1]];
   const direct = await syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home });
