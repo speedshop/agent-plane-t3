@@ -3,7 +3,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -45,29 +45,36 @@ test('extractGithubSlug and parseGitRemoteFromCwd handle HTTPS, SSH, and worktre
   assert.equal(parseGitRemoteFromCwd(plainDir), null);
 });
 
-test('syncProjects and --sync-projects create zero-code workspace stubs from Dispatcher /v1/projects', async t => {
+test('syncProjects and --sync-projects create pruned zero-code workspace stubs without gh duplicates', async t => {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'ap-t3-sync-')));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
   let seenAuth = null;
+  let currentProjects = [
+    {
+      name: 'puma/puma',
+      title: 'Puma',
+      default_template: 'puma',
+      repositories: [{ url: 'https://github.com/puma/puma.git', path: '/work/puma' }],
+    },
+    {
+      name: 'agent-plane',
+      default_template: 'setup',
+      repositories: [],
+    },
+  ];
+  let failProjects = false;
+
   const server = createServer((req, res) => {
     if (req.url === '/v1/projects') {
       seenAuth = req.headers.authorization;
+      if (failProjects) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unavailable' }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        projects: [
-          {
-            name: 'puma/puma',
-            default_template: 'puma',
-            repositories: [{ url: 'https://github.com/puma/puma.git', path: '/work/puma' }],
-          },
-          {
-            name: 'agent-plane',
-            default_template: 'setup',
-            repositories: [],
-          },
-        ],
-      }));
+      res.end(JSON.stringify({ projects: currentProjects }));
       return;
     }
     if (req.url === '/v1/models/validate') {
@@ -88,23 +95,44 @@ test('syncProjects and --sync-projects create zero-code workspace stubs from Dis
   writeFileSync(join(clientHome, 'operator.token'), 'op-secret-token\n');
 
   const t3Home = join(tmp, 't3-home');
+  mkdirSync(join(t3Home, 'projects', 'old-org', 'old-repo'), { recursive: true });
+  writeFileSync(join(t3Home, 'projects', 'old-org', 'old-repo', '.agent-plane.json'), JSON.stringify({ project: 'old-org/old-repo' }));
+  mkdirSync(join(t3Home, 'projects', 'legacy-flat'), { recursive: true });
+  writeFileSync(join(t3Home, 'projects', 'legacy-flat', '.agent-plane.json'), JSON.stringify({ project: 'legacy-flat' }));
+  mkdirSync(join(t3Home, 'projects', 'custom-user-dir'), { recursive: true });
+  writeFileSync(join(t3Home, 'projects', 'custom-user-dir', '.agent-plane.json'), JSON.stringify({ project: 'custom-user-dir' }));
+  writeFileSync(join(t3Home, 'projects', 'custom-user-dir', 'notes.txt'), 'keep me\n');
+
   const { stdout } = await execFileAsync(process.execPath, [ADAPTER, '--home', clientHome, '--sync-projects', t3Home], {
     encoding: 'utf8',
   });
   const summary = JSON.parse(stdout);
   assert.equal(seenAuth, 'Bearer op-secret-token');
   assert.equal(summary.syncedProjects.length, 2);
+  assert.equal(summary.prunedProjects.length, 2);
 
   const pumaMeta = JSON.parse(readFileSync(join(t3Home, 'projects', 'puma', 'puma', '.agent-plane.json'), 'utf8'));
-  assert.deepEqual(pumaMeta, { project: 'puma/puma', repository: 'puma/puma', template: 'puma' });
+  assert.deepEqual(pumaMeta, { project: 'puma/puma', title: 'Puma', repository: 'puma/puma', template: 'puma' });
 
   const setupMeta = JSON.parse(readFileSync(join(t3Home, 'projects', 'agent-plane', '.agent-plane.json'), 'utf8'));
   assert.deepEqual(setupMeta, { project: 'agent-plane', template: 'setup' });
 
-  assert.deepEqual(JSON.parse(readFileSync(join(t3Home, 'gh', 'puma', 'puma', '.agent-plane.json'), 'utf8')), { repository: 'puma/puma' });
-
+  assert.equal(existsSync(join(t3Home, 'gh')), false, 'syncProjects must not create duplicate gh/ tree');
+  assert.equal(existsSync(join(t3Home, 'projects', 'old-org')), false, 'stale 2-segment stub and empty parent must be pruned');
+  assert.equal(existsSync(join(t3Home, 'projects', 'legacy-flat')), false, 'stale 1-segment stub must be pruned');
+  assert.equal(existsSync(join(t3Home, 'projects', 'custom-user-dir', 'notes.txt')), true, 'non-stub user files must never be pruned');
+  failProjects = true;
+  await assert.rejects(
+    syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home }),
+    /HTTP 503/,
+  );
+  assert.equal(existsSync(join(t3Home, 'projects', 'puma', 'puma', '.agent-plane.json')), true);
+  failProjects = false;
+  currentProjects = [currentProjects[1]];
   const direct = await syncProjects({ dispatcherUrl, token: 'op-secret-token', targetDir: t3Home });
-  assert.equal(direct.syncedGhSlugs.length, 1);
+  assert.equal(direct.syncedProjects.length, 1);
+  assert.equal(direct.prunedProjects.length, 1);
+  assert.equal(existsSync(join(t3Home, 'projects', 'puma')), false);
 });
 
 test('--install merges providerInstances into T3 userdata/settings.json without clobbering existing settings', t => {

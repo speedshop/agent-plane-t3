@@ -398,3 +398,68 @@ test('negative cache throttles repeated Dispatcher lookups for projects without 
   }
   assert.equal(sessionsHits, 1, 'repeated misses within TTL must be served from negative cache');
 });
+
+test('syncAgentPlaneCatalogProjects syncs catalog stubs, returns titles, skips gh/, and prunes stale stubs', async t => {
+  let fail = false;
+  let catalog = [
+    {
+      name: 'speedshop/agent-plane',
+      title: 'Agent Plane',
+      default_template: 'agent-plane',
+      repositories: ['speedshop/agent-plane'],
+    },
+    {
+      name: 'scratch',
+      repositories: [],
+    },
+  ];
+  const dispatcher = await startServer(t, (req, res) => {
+    if (req.url === '/v1/projects') {
+      if (fail) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'bad_gateway' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ projects: catalog }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const broker = await startServer(t, (_req, res) => { res.writeHead(404).end(); });
+  const gateway = await startServer(t, (_req, res) => { res.writeHead(404).end(); });
+  setupApClientEnv(t, { dispatcherUrl: dispatcher.url, brokerUrl: broker.url, mcpGatewayUrl: gateway.url });
+
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-t3-catalog-sync-'));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(baseDir, 'projects', 'stale-org', 'stale-repo'), { recursive: true });
+  fs.writeFileSync(
+    path.join(baseDir, 'projects', 'stale-org', 'stale-repo', '.agent-plane.json'),
+    JSON.stringify({ project: 'stale-org/stale-repo' }),
+  );
+  fs.mkdirSync(path.join(baseDir, 'projects', 'user-kept'), { recursive: true });
+  fs.writeFileSync(path.join(baseDir, 'projects', 'user-kept', 'keep.txt'), 'do not delete\n');
+
+  const synced = await sandbox.syncAgentPlaneCatalogProjects(baseDir);
+  assert.equal(synced.length, 2);
+  assert.deepEqual(synced[0], {
+    name: 'speedshop/agent-plane',
+    title: 'Agent Plane',
+    workspaceRoot: path.resolve(baseDir, 'projects', 'speedshop', 'agent-plane'),
+    repository: 'speedshop/agent-plane',
+    template: 'agent-plane',
+  });
+  assert.deepEqual(synced[1], {
+    name: 'scratch',
+    title: 'scratch',
+    workspaceRoot: path.resolve(baseDir, 'projects', 'scratch'),
+  });
+  assert.equal(fs.existsSync(path.join(baseDir, 'gh')), false);
+  assert.equal(fs.existsSync(path.join(baseDir, 'projects', 'stale-org')), false);
+  assert.equal(fs.existsSync(path.join(baseDir, 'projects', 'user-kept', 'keep.txt')), true);
+
+  fail = true;
+  await assert.rejects(() => sandbox.syncAgentPlaneCatalogProjects(baseDir), /HTTP 502/);
+  assert.equal(fs.existsSync(path.join(baseDir, 'projects', 'scratch', '.agent-plane.json')), true);
+});

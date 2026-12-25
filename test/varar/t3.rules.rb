@@ -46,7 +46,7 @@ module T3BridgeSteps
       status: :implemented,
       tags: [:t3_blocker],
       files: ["lib/sync.mjs", "bin/ap-t3.mjs", "test/onboarding_sync_install.test.mjs"],
-      note: "ap-t3 --sync-projects syncs Dispatcher /v1/projects into lightweight .agent-plane.json and /gh/owner/repo stubs, and ap-t3 also routes local git checkouts via .git/config."
+      note: "ap-t3 --sync-projects and t3-server startup sync Dispatcher /v1/projects into pruned projects/ .agent-plane.json stubs and auto-register them as T3 projects, while ap-t3 also routes local git checkouts via .git/config."
     ),
     Rule.new(
       id: "T3-DYNAMIC-MODEL-PICKER",
