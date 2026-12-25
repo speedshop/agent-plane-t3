@@ -516,7 +516,6 @@ describe('T3 Pi-format usage log (BUG-012)', () => {
     const piSid = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
     const claudeSid = 'cccccccccccccccccccccccccccccccc';
     try {
-      // Seed turn-aggregated inflated Pi and Claude logs
       recordUsageTurn({
         sessionId: piSid,
         invocationId: 'turn-1',
