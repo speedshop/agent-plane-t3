@@ -11,8 +11,11 @@ import {
   inferProvider,
   recordUsageTurn,
   repairCodexUsageLogs,
+  repairUsageLogs,
   resolveUsageSink,
+  syncClaudeSessionUsageCalls,
   syncCodexSessionUsageCalls,
+  syncPiSessionUsageCalls,
 } from '../lib/usage-log.mjs';
 
 function decodeProtobufFields(bytes) {
@@ -474,4 +477,100 @@ describe('T3 Pi-format usage log (BUG-012)', () => {
     }
   });
 
+
+  it('syncCodexSessionUsageCalls emits running total_token_usage so identical consecutive calls are preserved', () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-codex-cum-'));
+    const env = { HOME: fakeHome, CODEX_HOME: join(fakeHome, '.codex') };
+    const sid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    try {
+      const res = syncCodexSessionUsageCalls({
+        sessionId: sid,
+        env,
+        calls: [
+          { number: 1, route: 'responses', model_id: 'gpt-6.3-astra', input_tokens: 1000, output_tokens: 100, cache_read_tokens: 500, input_includes_cache_read: true, finished_at: '2026-12-25T10:00:00.000Z' },
+          { number: 2, route: 'responses', model_id: 'gpt-6.3-astra', input_tokens: 1000, output_tokens: 100, cache_read_tokens: 500, input_includes_cache_read: true, finished_at: '2026-12-25T10:01:00.000Z' },
+        ],
+      });
+      assert.ok(res);
+      const lines = readFileSync(res.files[0], 'utf8').trim().split('\n').map(JSON.parse);
+      const tokenEvents = lines.filter((l) => l.type === 'event_msg' && l.payload?.type === 'token_count');
+      assert.equal(tokenEvents.length, 2);
+      assert.equal(tokenEvents[0].payload.info.total_token_usage.input_tokens, 1000);
+      assert.equal(tokenEvents[1].payload.info.total_token_usage.input_tokens, 2000);
+      assert.equal(tokenEvents[1].payload.info.total_token_usage.output_tokens, 200);
+      assert.equal(tokenEvents[1].payload.info.total_token_usage.cached_input_tokens, 1000);
+      assert.equal(tokenEvents[1].payload.info.total_token_usage.total_tokens, 2200);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it('syncPiSessionUsageCalls and syncClaudeSessionUsageCalls write per-request entries with cache_creation_tokens and repairUsageLogs repairs all harnesses', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'ap-t3-all-repair-'));
+    const env = {
+      HOME: fakeHome,
+      CODEX_HOME: join(fakeHome, '.codex'),
+      PI_CODING_AGENT_DIR: join(fakeHome, '.pi', 'agent'),
+      CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+    };
+    const piSid = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const claudeSid = 'cccccccccccccccccccccccccccccccc';
+    try {
+      // Seed turn-aggregated inflated Pi and Claude logs
+      recordUsageTurn({
+        sessionId: piSid,
+        invocationId: 'turn-1',
+        harness: 'pi',
+        model: 'gpt-6.3-astra',
+        rawUsage: { input_tokens: 320000, output_tokens: 4000, cached_input_tokens: 200000 },
+        env,
+        now: new Date('2026-12-25T10:00:00.000Z'),
+      });
+      recordUsageTurn({
+        sessionId: claudeSid,
+        invocationId: 'turn-1',
+        harness: 'claude',
+        model: 'claude-sonnet-5-6',
+        rawUsage: { input_tokens: 100, output_tokens: 500, cache_read_tokens: 10000 },
+        env,
+        now: new Date('2026-12-25T10:00:00.000Z'),
+      });
+
+      const piCalls = [
+        { number: 1, route: 'chat/completions', model_id: 'gpt-6.3-astra', input_tokens: 160000, output_tokens: 2000, cache_read_tokens: 100000, cache_creation_tokens: 0, input_includes_cache_read: true, cost_usd_micros: 999999, finished_at: '2026-12-25T10:00:01.000Z' },
+        { number: 2, route: 'chat/completions', model_id: 'gpt-6.3-astra', input_tokens: 160000, output_tokens: 2000, cache_read_tokens: 100000, cache_creation_tokens: 0, input_includes_cache_read: true, cost_usd_micros: 999999, finished_at: '2026-12-25T10:00:02.000Z' },
+      ];
+      const claudeCalls = [
+        { number: 1, route: 'messages', model_id: 'claude-sonnet-5-6', input_tokens: 100, output_tokens: 500, cache_read_tokens: 10000, cache_creation_tokens: 25000, input_includes_cache_read: false, cost_usd_micros: 999999, finished_at: '2026-12-25T10:00:05.000Z' },
+      ];
+
+      const summary = await repairUsageLogs({
+        env,
+        fetchCalls: async (sid) => (sid === piSid ? piCalls : sid === claudeSid ? claudeCalls : []),
+      });
+      assert.equal(summary.repaired, 2);
+
+      const piPath = join(fakeHome, '.pi', 'agent', 'sessions', 'agent-plane', `${piSid}.jsonl`);
+      const piLines = readFileSync(piPath, 'utf8').trim().split('\n').map(JSON.parse);
+      const piEntries = piLines.filter((l) => l.type === 'usage');
+      assert.equal(piEntries.length, 2);
+      assert.equal(piEntries[0].usage.input, 60000);
+      assert.equal(piEntries[0].usage.cacheRead, 100000);
+      assert.equal(piEntries[0].usage.output, 2000);
+      assert.equal(piEntries[0].usage.cost, undefined);
+
+      const claudePath = join(fakeHome, '.claude', 'projects', 'agent-plane', `${claudeSid}.jsonl`);
+      const claudeLines = readFileSync(claudePath, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.equal(claudeLines.length, 1);
+      assert.equal(claudeLines[0].costUSD, undefined);
+      assert.deepEqual(claudeLines[0].message.usage, {
+        input_tokens: 100,
+        output_tokens: 500,
+        cache_read_input_tokens: 10000,
+        cache_creation_input_tokens: 25000,
+      });
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
 });
