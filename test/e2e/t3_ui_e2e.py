@@ -130,9 +130,11 @@ class T3CodeE2ETest(unittest.TestCase):
         cls.t3_home.mkdir(parents=True, mode=0o700)
         cls.client_home = prepare_client_home(cls.tmp_root)
 
-        # EXTERNAL: Keep T3's built-in local providers disabled (matching production t3-server)
-        # with `usageAccess: "allowed"` so T3 scans Agent Plane usage logs without spawning
-        # local CLIs or triggering thread title-generation ENOENT failures.
+        # EXTERNAL: CI runs unpatched npm `t3` (without `t3code-agent-plane.patch`, which
+        # patches `UsageService.ts` for pingdotgg/t3code#50808 so `enabled: false` still scans
+        # `usageAccess: "allowed"`). Keep built-in usage readers enabled in CI with a distinct
+        # nonexistent binary path so `ap-t3 --install` preserves them here while migrating
+        # production's legacy `/nonexistent/agent-plane-usage-reader` stubs to `enabled: false`.
         settings_path = cls.t3_home / "userdata" / "settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
@@ -141,18 +143,21 @@ class T3CodeE2ETest(unittest.TestCase):
                     "providerInstances": {
                         "pi": {
                             "driver": "pi",
-                            "enabled": False,
+                            "enabled": True,
                             "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/t3-e2e-usage-reader"},
                         },
                         "claudeAgent": {
                             "driver": "claudeAgent",
-                            "enabled": False,
+                            "enabled": True,
                             "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/t3-e2e-usage-reader"},
                         },
                         "codex": {
                             "driver": "codex",
-                            "enabled": False,
+                            "enabled": True,
                             "usageAccess": "allowed",
+                            "config": {"binaryPath": "/nonexistent/t3-e2e-usage-reader"},
                         },
                     }
                 },

@@ -524,3 +524,29 @@ index 62ebe0a6..d6ca0b8b 100644
      yield* knownWorkspaces.assertContains(input.cwd);
      const target = yield* resolveWriteTarget(input);
      const realTargetPath = target.realTargetPath;
+diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
+index 163f0cd7..f84b5a1b 100644
+--- a/apps/server/src/usage/UsageService.ts
++++ b/apps/server/src/usage/UsageService.ts
+@@ -761,10 +761,9 @@ export const make = Effect.gen(function* () {
+     return yield* Effect.forEach(
+       entries.filter(
+         ([, instance]) =>
+-          usageInstanceEnabled(instance) &&
+-          (access === "allowed"
++          access === "allowed"
+             ? instance.usageAccess === "allowed"
+-            : instance.usageAccess === undefined),
++            : usageInstanceEnabled(instance) && instance.usageAccess === undefined,
+       ),
+       Effect.fnUntraced(function* ([id, instance]) {
+         const instanceConfig: ProviderUsageInstance<Config> = {
+@@ -2012,7 +2011,7 @@ export const make = Effect.gen(function* () {
+       // With no enabled usage grant, no reader can return history, so a cold provisional answer
+       // skips the remote pricing fetch while still loading saved rates and their background refresh.
+       const hasAllowedUsageInstance = Object.values(settings.providerInstances).some(
+-        (instance) => instance.usageAccess === "allowed" && usageInstanceEnabled(instance),
++        (instance) => instance.usageAccess === "allowed",
+       );
+       const skipsPricing = provisional && !fromMemory && !hasAllowedUsageInstance;
+       const [, collected] = yield* Effect.all(
