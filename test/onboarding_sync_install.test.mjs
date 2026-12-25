@@ -243,20 +243,44 @@ test('ap-t3 routes a local git checkout via .git/config remote.origin.url even w
   assert.equal(seenDiscover.some(d => d.repository === 'puma/puma'), true);
 });
 
-test('BUG-012: installProviderSettings enables pi provider with usageAccess=allowed so T3 scans agent-plane usage JSONL', () => {
+test('BUG-012: installProviderSettings keeps built-in providers disabled while setting usageAccess=allowed and cleans up legacy usage-reader stubs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ap-t3-usage-settings-'));
   const settingsPath = join(dir, 'settings.json');
-  writeFileSync(settingsPath, JSON.stringify({ theme: 'dark', providerInstances: { pi: { driver: 'pi', enabled: false } } }), 'utf8');
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      theme: 'dark',
+      providerInstances: {
+        pi: { driver: 'pi', enabled: false },
+        codex: {
+          driver: 'codex',
+          enabled: true,
+          usageAccess: 'allowed',
+          config: { binaryPath: '/nonexistent/agent-plane-usage-reader' },
+        },
+        claudeAgent: {
+          driver: 'claudeAgent',
+          enabled: true,
+          config: { binaryPath: '/usr/local/bin/claude' },
+        },
+      },
+    }),
+    'utf8',
+  );
 
   const merged = installProviderSettings({
     settingsPath,
     providerInstances: { 'ap-claude': { driver: 'acpRegistry', enabled: true } },
   });
   assert.equal(merged.providerInstances.pi.driver, 'pi');
-  assert.equal(merged.providerInstances.pi.enabled, true);
+  assert.equal(merged.providerInstances.pi.enabled, false);
   assert.equal(merged.providerInstances.pi.usageAccess, 'allowed');
-  assert.equal(merged.providerInstances.claudeAgent.usageAccess, 'allowed');
+  assert.equal(merged.providerInstances.codex.enabled, false);
+  assert.equal(merged.providerInstances.codex.config, undefined);
   assert.equal(merged.providerInstances.codex.usageAccess, 'allowed');
+  assert.equal(merged.providerInstances.claudeAgent.enabled, true);
+  assert.equal(merged.providerInstances.claudeAgent.config.binaryPath, '/usr/local/bin/claude');
+  assert.equal(merged.providerInstances.claudeAgent.usageAccess, 'allowed');
   assert.equal(merged.providerInstances.antigravity.driver, 'antigravity');
   assert.equal(merged.providerInstances.antigravity.enabled, false);
   assert.equal(merged.providerInstances.antigravity.usageAccess, 'allowed');
@@ -267,4 +291,5 @@ test('BUG-012: installProviderSettings enables pi provider with usageAccess=allo
     providerInstances: { 'ap-claude': { driver: 'acpRegistry', enabled: true } },
   });
   assert.equal(denied.providerInstances.pi.usageAccess, 'denied');
+  assert.equal(denied.providerInstances.pi.enabled, true);
 });
