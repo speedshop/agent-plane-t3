@@ -293,3 +293,60 @@ test('BUG-012: installProviderSettings keeps built-in providers disabled while s
   assert.equal(denied.providerInstances.pi.usageAccess, 'denied');
   assert.equal(denied.providerInstances.pi.enabled, true);
 });
+
+test('installProviderSettings seeds Gemini 4 usagePriceOverrides from models.dev without clobbering user overrides', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ap-t3-gemini4-overrides-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, 'settings.json');
+
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      usagePriceOverrides: {
+        'gemini-4-neon': { inputCostPerMillionTokens: 99, outputCostPerMillionTokens: 199 },
+        'custom-model': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 },
+      },
+    }),
+    'utf8',
+  );
+
+  const merged = installProviderSettings({
+    settingsPath,
+    providerInstances: { 'ap-agy': { driver: 'acpRegistry', enabled: true } },
+  });
+
+  assert.deepEqual(merged.usagePriceOverrides['gemini-4-hydrogen'], {
+    inputCostPerMillionTokens: 1.5,
+    outputCostPerMillionTokens: 7.5,
+    cacheReadCostPerMillionTokens: 0.075,
+  });
+  assert.deepEqual(merged.usagePriceOverrides['gemini-4-carbon'], {
+    inputCostPerMillionTokens: 4,
+    outputCostPerMillionTokens: 20,
+    cacheReadCostPerMillionTokens: 0.2,
+  });
+  assert.deepEqual(merged.usagePriceOverrides['gemini-4-argon'], {
+    inputCostPerMillionTokens: 4,
+    outputCostPerMillionTokens: 20,
+    cacheReadCostPerMillionTokens: 0.2,
+  });
+  assert.deepEqual(merged.usagePriceOverrides['gemini-4-neon'], {
+    inputCostPerMillionTokens: 99,
+    outputCostPerMillionTokens: 199,
+  });
+  assert.deepEqual(merged.usagePriceOverrides['custom-model'], {
+    inputCostPerMillionTokens: 1,
+    outputCostPerMillionTokens: 2,
+  });
+
+  const freshPath = join(dir, 'fresh-settings.json');
+  const fresh = installProviderSettings({
+    settingsPath: freshPath,
+    providerInstances: { 'ap-agy': { driver: 'acpRegistry', enabled: true } },
+  });
+  assert.deepEqual(fresh.usagePriceOverrides['gemini-4-neon'], {
+    inputCostPerMillionTokens: 3,
+    outputCostPerMillionTokens: 15,
+    cacheReadCostPerMillionTokens: 0.15,
+  });
+});
