@@ -378,3 +378,32 @@ test('installProviderSettings seeds Gemini 4 usagePriceOverrides from models.dev
     cacheReadCostPerMillionTokens: 0.15,
   });
 });
+
+test('installProviderSettings configures Agent Plane HTTP usageLimitSources without clobbering other sources', t => {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'ap-t3-limits-source-')));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const settingsPath = join(tmp, 'userdata', 'settings.json');
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify({
+    usageLimitSources: {
+      customHub: { kind: 'http', label: 'Custom', url: 'https://example.test/quota', enabled: true },
+    },
+  }, null, 2));
+
+  const merged = installProviderSettings({
+    settingsPath,
+    providerInstances: { ap_claude: { enabled: true } },
+    dispatcherUrl: 'http://127.0.0.1:4040/',
+    operatorToken: 'op-limit-token',
+  });
+
+  assert.equal(merged.usageLimitSources.customHub.url, 'https://example.test/quota');
+  assert.deepEqual(merged.usageLimitSources['agent-plane'], {
+    kind: 'http',
+    label: 'Agent Plane',
+    url: 'http://127.0.0.1:4040/v1/usage/limits',
+    managementKey: 'op-limit-token',
+    enabled: true,
+  });
+});

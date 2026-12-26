@@ -180,7 +180,7 @@ if (provider || providerAll || installSettingsPath !== undefined) {
       console.error('--install requires an absolute path to T3 userdata/settings.json');
       process.exit(2);
     }
-    installProviderSettings({ settingsPath: installSettingsPath, providerInstances });
+    installProviderSettings({ settingsPath: installSettingsPath, providerInstances, dispatcherUrl: clientData.dispatcher_url, operatorToken: token });
     writeFileSync(1, JSON.stringify({ installed: installSettingsPath, providers: Object.keys(providerInstances) }, null, 2) + '\n');
     process.exit(0);
   }
